@@ -8,6 +8,7 @@ import struct
 import lzma
 import zlib
 import xml.etree.ElementTree as ET
+import errno
 import fcntl
 import hashlib
 import logging
@@ -16,6 +17,7 @@ from pathlib import Path
 import plistlib
 import re
 import secrets
+import select
 import shutil
 import subprocess
 import sys
@@ -423,7 +425,7 @@ def select_package(data, work):
     data["media"] = 5 + (size + GIB - 1) // GIB
     check_storage(data)
     print(
-        f"  {pkg['URL']}\n  {size/GIB:.2f} GiB package • {data['media']} GiB sata2 • target unchanged"
+        f"  {pkg['URL']}\n  {size/GIB:.2f} GiB package • up to {data['media']} GiB sata2 • target unchanged"
     )
     if data.get("mode") in ("FULL", "ASSISTED"):
         print(
@@ -434,7 +436,7 @@ def select_package(data, work):
     print(
         "  macOS and Stage share target space. Allow at least 96 GiB on the target for recent versions."
     )
-    print(f"  Allow {2*size/GIB+12:.1f} GiB free in {CACHE} for a first download.")
+    print(f"  Allow {2*size/GIB+10:.1f} GiB free in {CACHE} for a first download.")
     if data.get("mode") in ("FULL", "ASSISTED"):
         if data["mode"] == "FULL":
             print("  FULL starts the VM now, even if you previously selected n.")
@@ -469,12 +471,39 @@ def chunk_records(manifest):
         yield length, digest
 
 
-def verify_chunks(stream, manifest):
+def verified_blocks(stream, manifest):
+    if manifest is None:
+        yield from iter(lambda: stream.read(4 << 20), b"")
+        return
     for length, digest in chunk_records(manifest):
         part = stream.read(length)
         if len(part) != length or hashlib.sha256(part).digest() != digest:
             raise InvalidPackage("Apple chunk mismatch.")
+        yield part
     require(not stream.read(1), "Extra data after final Apple chunk.")
+
+
+def verify_chunks(stream, manifest, *, sha1=False):
+    """Check the Apple chunks and compute both file hashes in one read."""
+    full = hashlib.sha256()
+    legacy = hashlib.sha1() if sha1 else None
+    for part in verified_blocks(stream, manifest):
+        full.update(part)
+        if legacy is not None:
+            legacy.update(part)
+    return full.hexdigest(), (legacy or full).digest()
+
+
+def verify_installer(path, size, manifest, expected):
+    require(path.stat().st_size == size, "Incomplete installer.")
+    with path.open("rb") as f:
+        if f.read(4) != b"xar!":
+            raise InvalidPackage("Expected an Apple XAR package.")
+        f.seek(-512, 2)
+        if f.read(4) != b"koly":
+            raise InvalidPackage("Missing pkgdmg trailer.")
+        f.seek(0)
+        return verify_chunks(f, manifest, sha1=expected is not None and len(expected) == 20)
 
 
 def file_hash(path):
@@ -583,23 +612,35 @@ def installer(pkg, work):
     if disputed.exists():
         require(expected is not None, f"Use catalogue verification for {disputed}.")
         require(disputed.stat().st_size == size, f"Unexpected size for {disputed}.")
+    free = shutil.disk_usage(CACHE).free
+    require(free >= size + 10 * GIB, f"Need {size/GIB+10:.1f} GiB free to stage the installer.")
     print("Checking installer cache…", flush=True)
-    ready = (
-        cached.is_file()
-        and cached.stat().st_size == size
-        and stamp.is_file()
-        and matches(cached, stamp.read_text())
-    )
+    if cached.is_file() and cached.stat().st_size == size and stamp.is_file():
+        print("Verifying cached Apple InstallAssistant.pkg…", flush=True)
+        try:
+            digest, actual = verify_installer(cached, size, manifest, expected)
+        except InvalidPackage:
+            # A changed manifest must not trigger another multi-GiB download
+            # when the local file is still identical to its verified copy.
+            if matches(cached, stamp.read_text()):
+                raise
+            print("Cached installer is invalid. Fetching a verified replacement.")
+        else:
+            if stamp.read_text() == digest:
+                require(
+                    expected is None or actual == expected,
+                    "Apple package digest mismatch. Cached file retained.",
+                )
+                return cached
+            print("Cached installer SHA-256 changed. Fetching a verified replacement.")
     path = disputed if disputed.exists() else partial
-    if ready:
-        path = cached
     existing = path.stat().st_size if path.is_file() else 0
-    needed = size + 12 * GIB + (0 if ready else max(0, size - existing))
+    needed = size + 10 * GIB + max(0, size - existing)
     require(
-        shutil.disk_usage(CACHE).free >= needed,
+        free >= needed,
         f"Need {needed/GIB:.1f} GiB free for full installer staging.",
     )
-    if not ready and existing != size:
+    if existing != size:
         print("Downloading Apple InstallAssistant.pkg…", flush=True)
         run(
             *CURL,
@@ -622,39 +663,19 @@ def installer(pkg, work):
         print("Rechecking retained installer without downloading the package again.", flush=True)
     print("Verifying Apple InstallAssistant.pkg…", flush=True)
     try:
-        require(path.stat().st_size == size, "Incomplete installer.")
-        with path.open("rb") as f:
-            if f.read(4) != b"xar!":
-                raise InvalidPackage("Expected an Apple XAR package.")
-            f.seek(-512, 2)
-            if f.read(4) != b"koly":
-                raise InvalidPackage("Missing pkgdmg trailer.")
-            if manifest is not None:
-                f.seek(0)
-                verify_chunks(f, manifest)
-        digest = stamp.read_text() if ready else file_hash(path)
-        if expected is not None:
-            actual = bytes.fromhex(digest)
-            if len(expected) == 20:
-                with path.open("rb") as f:
-                    actual = hashlib.file_digest(f, "sha1").digest()
-            if actual != expected:
-                if path != disputed:
-                    path.replace(disputed)
-                    path = disputed
-                checks = (
-                    "Apple chunk hashes passed" if manifest is not None else "No Apple chunk list"
-                )
-                raise RuntimeError(
-                    f"Apple package digest mismatch. Expected {expected.hex()}, got {actual.hex()}. "
-                    f"{checks}. Kept {path} for re-verification. Installation blocked."
-                )
+        digest, actual = verify_installer(path, size, manifest, expected)
+        if expected is not None and actual != expected:
+            if path != disputed:
+                path.replace(disputed)
+            checks = "Apple chunk hashes passed" if manifest is not None else "No Apple chunk list"
+            raise RuntimeError(
+                f"Apple package digest mismatch. Expected {expected.hex()}, got {actual.hex()}. "
+                f"{checks}. Kept {disputed} for re-verification. Installation blocked."
+            )
     except InvalidPackage:
         if path == partial:
             partial.unlink(missing_ok=True)
         raise
-    if ready:
-        return cached
     path.replace(cached)
     stamp.write_text(digest)
     return cached
@@ -831,9 +852,8 @@ exec "$PWD/$app/Contents/MacOS/InstallAssistant"
 """
 
 
-def add_installer(data, work, image, package):
-    archive = work / "app.cpio"
-    app_archive(package, archive)
+def add_installer(data, work, image, package, archive):
+    started = time.monotonic()
     script = work / "install.sh"
     name = RELEASES[int(data["release"]) - 1][0]
     size = package.stat().st_size
@@ -844,20 +864,49 @@ def add_installer(data, work, image, package):
         .replace("@SHA@", package.with_suffix(".sha256").read_text())
     )
     run("mcopy", "-i", image, archive, script, "::/", timeout=900)
-    # A FAT32 file must fit in 32 bits. Reuse one bounded temporary part.
-    part = work / "segment"
-    with package.open("rb") as src:
-        for index in range((size + PART_SIZE - 1) // PART_SIZE):
-            print(
-                f"Staging installer • part {index+1} of {(size+PART_SIZE-1)//PART_SIZE}", flush=True
-            )
-            with part.open("wb") as dst:
-                for offset in range(0, PART_SIZE, 4 << 20):
-                    block = src.read(min(4 << 20, PART_SIZE - offset))
-                    if not block:
-                        break
-                    dst.write(block)
-            run("mcopy", "-i", image, part, f"::/IA{index:02}", timeout=900)
+    # Stream bounded pieces straight into FAT32. No intermediate segment file.
+    parts = (size + PART_SIZE - 1) // PART_SIZE
+    with package.open("rb", buffering=0) as src:
+        for index in range(parts):
+            print(f"Staging installer • part {index+1} of {parts}", flush=True)
+            stream_part(src, min(PART_SIZE, size - src.tell()), image, index)
+    elapsed("Installer staging", started)
+
+
+def stream_part(src, length, image, index):
+    """Pipe exactly one part to mtools, including on filesystems without sendfile."""
+    cmd = ["mcopy", "-i", image, "-", f"::/IA{index:02}"]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, bufsize=0) as proc:
+        try:
+            fd = proc.stdin.fileno()
+            os.set_blocking(fd, False)
+            remaining = length
+            direct = True
+            pending = memoryview(b"")
+            while remaining:
+                require(select.select([], [fd], [], 900)[1], "Installer staging stalled.")
+                try:
+                    if direct:
+                        sent = os.sendfile(fd, src.fileno(), None, min(remaining, 4 << 20))
+                    else:
+                        if not pending:
+                            pending = memoryview(src.read(min(remaining, 1 << 20)))
+                        sent = os.write(fd, pending)
+                        pending = pending[sent:]
+                except BlockingIOError:
+                    continue
+                except OSError as error:
+                    if direct and error.errno in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                        direct = False
+                        continue
+                    raise
+                require(sent > 0, "Installer ended before the expected part size.")
+                remaining -= sent
+            proc.stdin.close()
+            require(proc.wait(timeout=900) == 0, f"mcopy failed staging installer part {index+1}.")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
 def check_storage(data):
@@ -865,6 +914,18 @@ def check_storage(data):
         stores().get(data["pool"], 0) >= int(data["disk"]) + data.get("media", 3) + 1,
         "Storage unavailable or insufficient for target and media.",
     )
+
+
+def elapsed(label, started):
+    message = f"{label} completed in {time.monotonic()-started:.1f}s"
+    logging.info(message)
+    print(message, flush=True)
+
+
+def media_size(content_bytes):
+    # Room for FAT tables, directory entries, cluster rounding and small scripts.
+    padding = max(128 << 20, content_bytes // 50)
+    return max(3, (content_bytes + padding + GIB - 1) // GIB)
 
 
 def prepare(data, work, package=None):
@@ -879,15 +940,23 @@ def prepare(data, work, package=None):
     for suffix in ("dmg", "chunklist"):
         file = source / ("BaseSystem." + suffix)
         os.link(file, folder / file.name)
+    if package:
+        archive = work / "app.cpio"
+        app_archive(package, archive)
+        payload = sum(p.stat().st_size for p in (package, archive, *folder.iterdir()))
+        capacity = media_size(payload)
+        require(capacity <= data["media"], "Recovery contents exceed the confirmed capacity.")
+        data["media"] = capacity
     image = work / "recovery.raw"
+    capacity = data.get("media", 3)
     with image.open("xb") as stream:
-        stream.truncate(data.get("media", 3) * GIB)
-    print("Preparing Recovery FAT32 disk…")
+        stream.truncate(capacity * GIB)
+    print(f"Preparing {capacity} GiB Recovery FAT32 disk…")
     run("mformat", "-i", image, "-F", "-v", "RECOVERY", "::")
     run("mcopy", "-i", image, "-s", folder, "::/", timeout=900)
 
     if package:
-        add_installer(data, work, image, package)
+        add_installer(data, work, image, package, archive)
         if data.get("mode") in ("FULL", "ASSISTED"):
             provision_media(data, work, image)
 
@@ -1140,6 +1209,7 @@ def create(data, vendor, work):
         if data["mode"] == "FULL":
             identity = ["--smbios1", "uuid=" + data["uuid"]]
     available(vmid)
+    started = time.monotonic()
     print(f"Creating VM {vmid}… If interrupted, inspect its state before retrying.")
     run(
         "qm",
@@ -1185,6 +1255,7 @@ def create(data, vendor, work):
         live=True,
         timeout=None,
     )
+    elapsed("Proxmox VM creation and disk imports", started)
     config = dict(
         line.split(": ", 1) for line in run("qm", "config", vmid).splitlines() if ": " in line
     )
@@ -1264,7 +1335,9 @@ def main():
                 if not pkg:
                     print("Cancelled.")
                     return
+                started = time.monotonic()
                 package = installer(pkg, work)
+                elapsed("Installer retrieval and verification", started)
             prepare(data, work, package)
             create(data, vendor, work)
 

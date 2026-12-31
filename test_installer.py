@@ -134,7 +134,10 @@ class InstallerTests(unittest.TestCase):
             f.truncate(128 << 20)
         g.run("mformat", "-i", image, "-F", "::")
         with patch.object(g, "PART_SIZE", 256):
-            g.add_installer({"release": "6"}, self.work, image, pkg)
+            archive_path = self.work / "app.cpio"
+            g.app_archive(pkg, archive_path)
+            g.add_installer({"release": "6"}, self.work, image, pkg, archive_path)
+            self.assertFalse((self.work / "segment").exists())
         media = self.work / "RECOVERY"
         media.mkdir()
         g.run("mcopy", "-i", image, "::*", media)
@@ -223,7 +226,9 @@ class InstallerTests(unittest.TestCase):
             g.shutil, "disk_usage"
         ) as usage:
             usage.return_value.free = 100 * g.GIB
-            with patch.object(g, "file_hash", side_effect=OSError), self.assertRaises(OSError):
+            with patch.object(g, "verify_installer", side_effect=OSError), self.assertRaises(
+                OSError
+            ):
                 g.installer(pkg, self.work)
             self.assertEqual(g.installer(pkg, self.work).read_bytes(), body)
             self.assertEqual(curl.call_count, 1)
@@ -368,3 +373,62 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(g.installer(pkg, self.work).read_bytes(), body)
             self.assertFalse(retained.exists())
             download.assert_not_called()
+
+    def test_verification_reads_package_once(self):
+        pieces = [b"one", b"two"]
+        header = struct.pack("<4sIBBBxQQQ", b"CNKL", 36, 1, 1, 1, 2, 36, 108)
+        manifest = header + b"".join(
+            struct.pack("<I32s", len(b), hashlib.sha256(b).digest()) for b in pieces
+        )
+
+        class Sequential(io.BytesIO):
+            def seek(self, *args):
+                raise AssertionError("Unexpected second read")
+
+        body = b"".join(pieces)
+        self.assertEqual(
+            g.verify_chunks(Sequential(body), manifest, sha1=True),
+            (hashlib.sha256(body).hexdigest(), hashlib.sha1(body).digest()),
+        )
+
+    def test_stream_fallback_and_short_read(self):
+        import errno
+
+        image = self.work / "recovery.raw"
+        with image.open("xb") as f:
+            f.truncate(128 << 20)
+        g.run("mformat", "-i", image, "-F", "::")
+        source = self.work / "input"
+        source.write_bytes(bytes(range(256)) * 9000)
+        with source.open("rb", buffering=0) as stream, patch.object(
+            g.os, "sendfile", side_effect=OSError(errno.EINVAL, "unsupported")
+        ):
+            g.stream_part(stream, source.stat().st_size, image, 0)
+            with self.assertRaisesRegex(RuntimeError, "ended"):
+                g.stream_part(stream, 1, image, 1)
+        g.run("mcopy", "-i", image, "::/IA00", self.work / "output")
+        self.assertEqual(source.read_bytes(), (self.work / "output").read_bytes())
+
+    def test_media_size(self):
+        self.assertEqual(g.media_size(12 * g.GIB), 13)
+        self.assertEqual(g.media_size(1), 3)
+        self.assertEqual(g.media_size(16 * g.GIB - 1), 17)
+
+    def test_changed_manifest_does_not_redownload_intact_cache(self):
+        url = "https://swcdn.apple.com/a/InstallAssistant.pkg"
+        body = fixture(b"cached")
+        cached = self.work / (hashlib.sha256(url.encode()).hexdigest() + ".pkg")
+        cached.write_bytes(body)
+        cached.with_suffix(".sha256").write_text(g.file_hash(cached))
+        pkg = dict(URL=url, Size=len(body), IntegrityDataURL=url + ".integrityDataV1")
+        manifest = struct.pack(
+            "<4sIBBBxQQQI32s", b"CNKL", 36, 1, 1, 1, 1, 36, 72, len(body), bytes(32)
+        )
+        with patch.object(g, "metadata", return_value=manifest), patch.object(
+            g, "run"
+        ) as download, patch.object(g.shutil, "disk_usage") as usage:
+            usage.return_value.free = 100 * g.GIB
+            with self.assertRaisesRegex(g.InvalidPackage, "chunk mismatch"):
+                g.installer(pkg, self.work)
+            download.assert_not_called()
+            self.assertEqual(cached.read_bytes(), body)
