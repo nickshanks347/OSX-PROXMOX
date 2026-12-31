@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import uuid
+from typing import NamedTuple
 
 GIB = 1 << 30
 CACHE = Path("/var/cache/osx-proxmox")
@@ -499,39 +500,66 @@ def package_digest(value):
     raise RuntimeError("Invalid Apple package digest. Expected SHA-1 or SHA-256 in binary or hex.")
 
 
-# Ventura 13.7.8 (22H730). The catalogue Digest identifies this metadata
-# revision but disagrees with the file hash independently recorded at
-# https://github.com/littlebyteorg/appledb/blob/main/osFiles/macOS/22x%20-%2013.x/22H730.json
-# Bind the exact Apple HTTPS manifest observed on PVE to the package.
+class InstallerRecord(NamedTuple):
+    release: str
+    size: int
+    catalogue: str
+    file_sha1: str
+    manifest_sha1: str | None = None
+
+
+# Some catalogue Digest fields differ from the package SHA-1. Only match
+# exact Apple assets with independent whole-file records (AppleDB, README).
 VENTURA_URL = (
     "https://swcdn.apple.com/content/downloads/09/46/093-22004-A_QNZEDC334I/"
     "phigx2zvoggml6sh79my4y51fnvgy8hix4/InstallAssistant.pkg"
 )
-VENTURA_CATALOGUE = bytes.fromhex("072098c6b951701714537d333f8e7dded6d64390")
-VENTURA_MANIFEST = bytes.fromhex("0dc86b61e1f9b117b9a733c98c98c3845f6a36e1")
-VENTURA_FILE = bytes.fromhex("1ddaf5f11f2fafc57168df540b4000a8a5d3be6a")
+SEQUOIA_URL = (
+    "https://swcdn.apple.com/content/downloads/22/47/142-82567-A_VLNBW2YORC/"
+    "8j0gj24j4tvu2yj5flu5uw1989rs4i4yjc/InstallAssistant.pkg"
+)
+INSTALLERS = {
+    VENTURA_URL: InstallerRecord(
+        "Ventura 13.7.8 (22H730)",
+        12205110942,
+        "072098c6b951701714537d333f8e7dded6d64390",
+        "1ddaf5f11f2fafc57168df540b4000a8a5d3be6a",
+        "0dc86b61e1f9b117b9a733c98c98c3845f6a36e1",
+    ),
+    SEQUOIA_URL: InstallerRecord(
+        "Sequoia 15.8.5 (24H350)",
+        15653327810,
+        "46cf10e6c3962c2a2fad3458d58fb3bc4192b7c0",
+        "a7241d863f6ef2144cc722870e416879feda0a07",
+    ),
+}
 
 
 def verification_plan(pkg, work):
     expected = package_digest(pkg.get("Digest"))
     url = pkg.get("IntegrityDataURL")
-    pinned = pkg["URL"] == VENTURA_URL
-    if pinned:
-        require(pkg["Size"] == 12205110942, "Unexpected Ventura 13.7.8 package size.")
+    record = INSTALLERS.get(pkg["URL"])
+    if record:
+        require(pkg["Size"] == record.size, f"Unexpected {record.release} package size.")
         if expected is not None:
             require(
-                expected in (VENTURA_CATALOGUE, VENTURA_FILE),
-                "Ventura catalogue changed. Review package metadata before downloading.",
+                expected.hex() in (record.catalogue, record.file_sha1),
+                f"{record.release} catalogue changed. Review package metadata before downloading.",
             )
-        url = VENTURA_URL + ".integrityDataV1"
+        # Always require the matching HTTPS chunk list, including direct URL retries.
+        canonical = pkg["URL"] + ".integrityDataV1"
+        require(not url or apple_url(url) == canonical, "Unexpected installer integrity URL.")
+        url = canonical
     manifest = metadata(url, work) if url else None
-    if pinned:
-        require(
-            len(manifest) == 41972 and hashlib.sha1(manifest).digest() == VENTURA_MANIFEST,
-            "Ventura integrity file changed. Review Apple metadata before downloading.",
-        )
-        print("Ventura 13.7.8 • checking Apple SHA-256 chunks and independent file SHA-1")
-        expected = VENTURA_FILE
+    if record:
+        if record.manifest_sha1:
+            require(
+                len(manifest) == 41972
+                and hashlib.sha1(manifest).hexdigest() == record.manifest_sha1,
+                f"{record.release} integrity file changed. Review Apple metadata before downloading.",
+            )
+        print(f"{record.release} • checking Apple SHA-256 chunks and independent file SHA-1")
+        expected = bytes.fromhex(record.file_sha1)
     if manifest is not None:
         require(
             sum(n for n, _ in chunk_records(manifest)) == pkg["Size"],
@@ -590,6 +618,8 @@ def installer(pkg, work):
             live=True,
             timeout=None,
         )
+    if path == disputed:
+        print("Rechecking retained installer without downloading the package again.", flush=True)
     print("Verifying Apple InstallAssistant.pkg…", flush=True)
     try:
         require(path.stat().st_size == size, "Incomplete installer.")

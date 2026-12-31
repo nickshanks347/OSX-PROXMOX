@@ -287,7 +287,9 @@ class InstallerTests(unittest.TestCase):
             curl.assert_not_called()
 
     def test_ventura_plan_keeps_both_checks(self):
-        pkg = dict(URL=g.VENTURA_URL, Size=12205110942, Digest=g.VENTURA_CATALOGUE.hex())
+        pkg = dict(
+            URL=g.VENTURA_URL, Size=12205110942, Digest=g.INSTALLERS[g.VENTURA_URL].catalogue
+        )
         # Synthetic manifest with the observed record count and total byte size.
         header = struct.pack("<4sIBBBxQQQ", b"CNKL", 36, 1, 1, 2, 1164, 36, 41940)
         record = struct.Struct("<I32s")
@@ -297,11 +299,72 @@ class InstallerTests(unittest.TestCase):
             + record.pack(pkg["Size"] - 1163 * (10 << 20), bytes(32))
             + bytes(32)
         )
-        with patch.object(g, "metadata", return_value=manifest), patch.object(
-            g, "VENTURA_MANIFEST", hashlib.sha1(manifest).digest()
+        with patch.object(g, "metadata", return_value=manifest), patch.dict(
+            g.INSTALLERS,
+            {
+                g.VENTURA_URL: g.INSTALLERS[g.VENTURA_URL]._replace(
+                    manifest_sha1=hashlib.sha1(manifest).hexdigest()
+                )
+            },
         ):
             expected, checks = g.verification_plan(pkg, self.work)
             self.assertEqual(expected.hex(), "1ddaf5f11f2fafc57168df540b4000a8a5d3be6a")
             self.assertEqual(checks, manifest)
             with self.assertRaisesRegex(g.InvalidPackage, "chunk mismatch"):
                 g.verify_chunks(io.BytesIO(b"bad"), checks)
+
+    def test_sequoia_24h350_metadata(self):
+        pkg = dict(
+            URL=g.SEQUOIA_URL, Size=15653327810, Digest="46cf10e6c3962c2a2fad3458d58fb3bc4192b7c0"
+        )
+        self.assertEqual(
+            hashlib.sha256(pkg["URL"].encode()).hexdigest(),
+            "20c742a65d761cfacbabfbb46e8b0a07bd83bd6cbe79300ff66f864230e0156b",
+        )
+        with patch.object(g, "metadata", return_value=b"fixture") as fetch, patch.object(
+            g, "chunk_records", return_value=[(pkg["Size"], bytes(32))]
+        ):
+            for source in [pkg, dict(pkg, Digest=None)]:
+                expected, _ = g.verification_plan(source, self.work)
+                self.assertEqual(expected.hex(), "a7241d863f6ef2144cc722870e416879feda0a07")
+                fetch.assert_called_with(pkg["URL"] + ".integrityDataV1", self.work)
+            for change in [
+                dict(Digest="0" * 40),
+                dict(Size=1),
+                dict(IntegrityDataURL="https://swcdn.apple.com/wrong"),
+            ]:
+                with self.assertRaises(RuntimeError):
+                    g.verification_plan(dict(pkg, **change), self.work)
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_retained_sequoia_requires_valid_chunks_before_promotion(self):
+        body = fixture(b"sequoia")
+        record = g.INSTALLERS[g.SEQUOIA_URL]._replace(
+            size=len(body), file_sha1=hashlib.sha1(body).hexdigest()
+        )
+        pkg = dict(URL=g.SEQUOIA_URL, Size=len(body), Digest=record.catalogue)
+        retained = (
+            self.work
+            / "20c742a65d761cfacbabfbb46e8b0a07bd83bd6cbe79300ff66f864230e0156b.unverified"
+        )
+        retained.write_bytes(body)
+        header = struct.pack("<4sIBBBxQQQ", b"CNKL", 36, 1, 1, 1, 1, 36, 72)
+
+        def manifest(chunk):
+            return header + struct.pack("<I32s", len(body), hashlib.sha256(chunk).digest())
+
+        with patch.dict(g.INSTALLERS, {g.SEQUOIA_URL: record}), patch.object(
+            g, "run"
+        ) as download, patch.object(
+            g, "metadata", side_effect=[manifest(b"bad"), manifest(body)]
+        ), patch.object(
+            g.shutil, "disk_usage"
+        ) as usage:
+            usage.return_value.free = 100 * g.GIB
+            with self.assertRaisesRegex(g.InvalidPackage, "chunk mismatch"):
+                g.installer(pkg, self.work)
+            self.assertTrue(retained.exists())
+            self.assertFalse(retained.with_suffix(".pkg").exists())
+            self.assertEqual(g.installer(pkg, self.work).read_bytes(), body)
+            self.assertFalse(retained.exists())
+            download.assert_not_called()
