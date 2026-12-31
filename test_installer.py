@@ -180,7 +180,7 @@ class InstallerTests(unittest.TestCase):
                     self.assertEqual(g.installer(pkg, self.work).read_bytes(), body)
             self.assertEqual(curl.call_count, 1)
             pkg["Digest"] = "0" * 40
-            with self.assertRaisesRegex(g.InvalidPackage, "digest mismatch"):
+            with self.assertRaisesRegex(RuntimeError, "digest mismatch"):
                 g.installer(pkg, self.work)
 
     def test_invalid_digest_before_download(self):
@@ -209,3 +209,81 @@ class InstallerTests(unittest.TestCase):
                 g.installer(pkg, self.work)
             self.assertEqual(g.installer(pkg, self.work).read_bytes(), body)
             self.assertEqual(curl.call_count, 1)
+
+    def test_disputed_package_requires_catalogue_recheck(self):
+        body = fixture(b"ventura")
+        pkg = {
+            "URL": "https://swcdn.apple.com/InstallAssistant.pkg",
+            "Size": len(body),
+            "Digest": "0" * 40,
+            "IntegrityDataURL": "https://swcdn.apple.com/chunks",
+        }
+        header = struct.pack("<4sIBBBxQQQ", b"CNKL", 36, 1, 1, 1, 1, 36, 72)
+        manifest = header + struct.pack("<I32s", len(body), hashlib.sha256(body).digest())
+
+        def fetch(*cmd, **kwargs):
+            Path(cmd[-2]).write_bytes(body)
+
+        with patch.object(g, "run", side_effect=fetch) as curl, patch.object(
+            g, "metadata", return_value=manifest
+        ), patch.object(g.shutil, "disk_usage") as usage:
+            usage.return_value.free = 100 * g.GIB
+            with self.assertRaisesRegex(RuntimeError, "Apple chunk hashes passed"):
+                g.installer(pkg, self.work)
+            self.assertFalse(list(self.work.glob("*.pkg")))
+            self.assertEqual(next(self.work.glob("*.unverified")).read_bytes(), body)
+            with self.assertRaisesRegex(RuntimeError, "catalogue verification"):
+                g.installer(dict(pkg, Digest=None, IntegrityDataURL=None), self.work)
+            pkg["Digest"] = hashlib.sha1(body).hexdigest()
+            self.assertEqual(g.installer(pkg, self.work).read_bytes(), body)
+            self.assertEqual(curl.call_count, 1)
+
+    def test_inconsistent_manifest_stops_before_large_download(self):
+        pkg = {
+            "URL": "https://swcdn.apple.com/InstallAssistant.pkg",
+            "Size": 123,
+            "IntegrityDataURL": "https://swcdn.apple.com/chunks",
+        }
+        header = struct.pack("<4sIBBBxQQQ", b"CNKL", 36, 1, 1, 1, 1, 36, 72)
+        manifest = header + struct.pack("<I32s", 122, bytes(32))
+        with patch.object(g, "run") as curl, patch.object(
+            g, "metadata", return_value=manifest
+        ), patch.object(g.shutil, "disk_usage") as usage:
+            usage.return_value.free = 100 * g.GIB
+            with self.assertRaisesRegex(RuntimeError, "disagree on package size"):
+                g.installer(pkg, self.work)
+            curl.assert_not_called()
+
+    def test_ventura_manifest_and_file_required(self):
+        pkg = dict(
+            URL=g.VENTURA_URL, Size=12205110942, Digest="072098c6b951701714537d333f8e7dded6d64390"
+        )
+        with patch.object(g, "metadata", return_value=bytes(41972)) as metadata, patch.object(
+            g, "run"
+        ) as curl:
+            with self.assertRaisesRegex(RuntimeError, "integrity file changed"):
+                g.installer(pkg, self.work)
+            metadata.assert_called_once_with(g.VENTURA_URL + ".integrityDataV1", self.work)
+            with self.assertRaisesRegex(RuntimeError, "catalogue changed"):
+                g.installer(dict(pkg, Digest="1" * 40), self.work)
+            curl.assert_not_called()
+
+    def test_ventura_plan_keeps_both_checks(self):
+        pkg = dict(URL=g.VENTURA_URL, Size=12205110942, Digest=g.VENTURA_CATALOGUE.hex())
+        # Synthetic manifest with the observed record count and total byte size.
+        header = struct.pack("<4sIBBBxQQQ", b"CNKL", 36, 1, 1, 2, 1164, 36, 41940)
+        record = struct.Struct("<I32s")
+        manifest = (
+            header
+            + record.pack(10 << 20, bytes(32)) * 1163
+            + record.pack(pkg["Size"] - 1163 * (10 << 20), bytes(32))
+            + bytes(32)
+        )
+        with patch.object(g, "metadata", return_value=manifest), patch.object(
+            g, "VENTURA_MANIFEST", hashlib.sha1(manifest).digest()
+        ):
+            expected, checks = g.verification_plan(pkg, self.work)
+            self.assertEqual(expected.hex(), "1ddaf5f11f2fafc57168df540b4000a8a5d3be6a")
+            self.assertEqual(checks, manifest)
+            with self.assertRaisesRegex(g.InvalidPackage, "chunk mismatch"):
+                g.verify_chunks(io.BytesIO(b"bad"), checks)

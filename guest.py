@@ -420,10 +420,11 @@ def select_package(data, work):
     return pkg if input("  Type CREATE to download and create the VM › ") == "CREATE" else None
 
 
-def verify_chunks(stream, manifest):
+def chunk_records(manifest):
     record = struct.Struct("<I32s")
     # IntegrityDataURL is delivered over authenticated HTTPS. Validate each
     # Apple CNKL record against the package, without trusting its chunk sizes.
+    require(len(manifest) >= 36, "Truncated Apple integrity header.")
     magic, header, version, method, _, count, offset, end = struct.unpack_from(
         "<4sIBBBxQQQ", manifest
     )
@@ -436,6 +437,11 @@ def verify_chunks(stream, manifest):
     for pos in range(offset, end, record.size):
         length, digest = record.unpack_from(manifest, pos)
         require(0 < length <= 64 << 20, "Unexpected Apple chunk size.")
+        yield length, digest
+
+
+def verify_chunks(stream, manifest):
+    for length, digest in chunk_records(manifest):
         part = stream.read(length)
         if len(part) != length or hashlib.sha256(part).digest() != digest:
             raise InvalidPackage("Apple chunk mismatch.")
@@ -465,17 +471,62 @@ def package_digest(value):
     raise RuntimeError("Invalid Apple package digest. Expected SHA-1 or SHA-256 in binary or hex.")
 
 
+# Ventura 13.7.8 (22H730). The catalogue Digest identifies this metadata
+# revision but disagrees with the file hash independently recorded at
+# https://github.com/littlebyteorg/appledb/blob/main/osFiles/macOS/22x%20-%2013.x/22H730.json
+# Bind the exact Apple HTTPS manifest observed on PVE to the package.
+VENTURA_URL = (
+    "https://swcdn.apple.com/content/downloads/09/46/093-22004-A_QNZEDC334I/"
+    "phigx2zvoggml6sh79my4y51fnvgy8hix4/InstallAssistant.pkg"
+)
+VENTURA_CATALOGUE = bytes.fromhex("072098c6b951701714537d333f8e7dded6d64390")
+VENTURA_MANIFEST = bytes.fromhex("0dc86b61e1f9b117b9a733c98c98c3845f6a36e1")
+VENTURA_FILE = bytes.fromhex("1ddaf5f11f2fafc57168df540b4000a8a5d3be6a")
+
+
+def verification_plan(pkg, work):
+    expected = package_digest(pkg.get("Digest"))
+    url = pkg.get("IntegrityDataURL")
+    pinned = pkg["URL"] == VENTURA_URL
+    if pinned:
+        require(pkg["Size"] == 12205110942, "Unexpected Ventura 13.7.8 package size.")
+        if expected is not None:
+            require(
+                expected in (VENTURA_CATALOGUE, VENTURA_FILE),
+                "Ventura catalogue changed. Review package metadata before downloading.",
+            )
+        url = VENTURA_URL + ".integrityDataV1"
+    manifest = metadata(url, work) if url else None
+    if pinned:
+        require(
+            len(manifest) == 41972 and hashlib.sha1(manifest).digest() == VENTURA_MANIFEST,
+            "Ventura integrity file changed. Review Apple metadata before downloading.",
+        )
+        print("Ventura 13.7.8 • checking Apple SHA-256 chunks and independent file SHA-1")
+        expected = VENTURA_FILE
+    if manifest is not None:
+        require(
+            sum(n for n, _ in chunk_records(manifest)) == pkg["Size"],
+            "Apple integrity data and catalogue disagree on package size.",
+        )
+    return expected, manifest
+
+
 class InvalidPackage(RuntimeError):
-    """Only discard downloaded bytes when verification proves them invalid."""
+    """Package content or integrity checks failed."""
 
 
 def installer(pkg, work):
-    expected = package_digest(pkg.get("Digest"))
+    expected, manifest = verification_plan(pkg, work)
     url, size = pkg["URL"], pkg["Size"]
     key = hashlib.sha256(url.encode()).hexdigest()
     cached = CACHE / (key + ".pkg")
     stamp = cached.with_suffix(".sha256")
     partial = cached.with_suffix(".part")
+    disputed = cached.with_suffix(".unverified")
+    if disputed.exists():
+        require(expected is not None, f"Use catalogue verification for {disputed}.")
+        require(disputed.stat().st_size == size, f"Unexpected size for {disputed}.")
     print("Checking installer cache…", flush=True)
     ready = (
         cached.is_file()
@@ -483,14 +534,15 @@ def installer(pkg, work):
         and stamp.is_file()
         and matches(cached, stamp.read_text())
     )
-    existing = partial.stat().st_size if partial.is_file() else 0
+    path = disputed if disputed.exists() else partial
+    if ready:
+        path = cached
+    existing = path.stat().st_size if path.is_file() else 0
     needed = size + 12 * GIB + (0 if ready else max(0, size - existing))
     require(
         shutil.disk_usage(CACHE).free >= needed,
         f"Need {needed/GIB:.1f} GiB free for full installer staging.",
     )
-    manifest = metadata(pkg["IntegrityDataURL"], work) if pkg.get("IntegrityDataURL") else None
-    path = cached if ready else partial
     if not ready and existing != size:
         print("Downloading Apple InstallAssistant.pkg…", flush=True)
         run(
@@ -529,14 +581,23 @@ def installer(pkg, work):
                 with path.open("rb") as f:
                     actual = hashlib.file_digest(f, "sha1").digest()
             if actual != expected:
-                raise InvalidPackage("Apple package digest mismatch.")
+                if path != disputed:
+                    path.replace(disputed)
+                    path = disputed
+                checks = (
+                    "Apple chunk hashes passed" if manifest is not None else "No Apple chunk list"
+                )
+                raise RuntimeError(
+                    f"Apple package digest mismatch. Expected {expected.hex()}, got {actual.hex()}. "
+                    f"{checks}. Kept {path} for re-verification. Installation blocked."
+                )
     except InvalidPackage:
-        if not ready:
+        if path == partial:
             partial.unlink(missing_ok=True)
         raise
     if ready:
         return cached
-    partial.replace(cached)
+    path.replace(cached)
     stamp.write_text(digest)
     return cached
 
