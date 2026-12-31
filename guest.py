@@ -730,7 +730,13 @@ done
 [[ $count == 3 && -n "$target" ]] || stop "Expected three physical disks and one fresh marked target"
 layout=$(diskutil list "$target")
 [[ "$layout" == *"$target"* && ! "$layout" =~ disk[0-9]+s[0-9]+ ]] || stop "Unexpected partitions"
-[[ $(field "$target" Whole) == true && $(field "$target" Writable) == true ]] || stop "Invalid disk"
+for flag in WholeDisk WritableMedia; do
+    value=$(field "$target" "$flag") || stop "Cannot read $flag for $target"
+    case "$value" in
+        true|1) ;;
+        *) stop "$target failed $flag check ($value)" ;;
+    esac
+done
 echo "Preparing new @GIB@ GiB disk $target for VM @ID@"
 claim "$target" || stop "Target changed"
 diskutil eraseDisk APFS macOS GPT "$target"
@@ -1019,6 +1025,8 @@ def send_keys(data, groups):
 def type_line(data, line):
     keys = {
         " ": "spc",
+        ".": "dot",
+        "=": "equal",
         "/": "slash",
         "-": "minus",
         "'": "apostrophe",
@@ -1027,6 +1035,8 @@ def type_line(data, line):
     }
     shifted = {
         "$": "4",
+        '"': "apostrophe",
+        "~": "grave_accent",
         "(": "9",
         ")": "0",
         "^": "6",
@@ -1047,7 +1057,12 @@ DISK_CHECK = (
 )
 
 
-def check_recovery(vmid):
+# Older FULL media has a machine-specific marker embedded in auto.sh. Adapt
+# only its disk-flag condition in memory, preserving all other checks.
+RESUME = "bash -c \"$(sed 's/ Whole)/ WholeDisk)/;s/ Writable)/ WritableMedia)/;s/== true/=~ ^(true|1)$/g' /Volumes/RECOVERY/auto.sh)\""
+
+
+def check_recovery(vmid, resume=False):
     require(number(100, 999999999)(vmid), "Invalid VMID.")
     config = run("qm", "config", vmid)
     match = re.search(r"^smbios1: .*?uuid=([a-fA-F0-9-]{36})", config, re.M)
@@ -1057,6 +1072,21 @@ def check_recovery(vmid):
         "Expected a guest UUID and three dedicated SATA disks.",
     )
     identity = str(uuid.UUID(match[1]))
+    if resume:
+        target = re.search(r"^sata1: (.+)$", config, re.M)[1]
+        print(
+            f"VM {vmid} • sata1: {target}\n"
+            "Only continue at an empty US Recovery Terminal prompt after 'Stopped: Invalid disk'.\n"
+            "This retries formatting the fresh marked guest target and launches startosinstall "
+            "with the previously accepted Apple licence. Leave the guest keyboard idle."
+        )
+        if (
+            input(f"Type RESUME {vmid} to authorize guest formatting › ").strip()
+            == f"RESUME {vmid}"
+        ):
+            type_line({"id": vmid, "uuid": identity}, RESUME)
+            print("Retry command sent. Check Recovery Terminal for the result.")
+        return
     print(f"VM {vmid}: open Recovery Terminal at an empty prompt. This will type:\n{DISK_CHECK}")
     if input(f"Type {vmid} to confirm this console › ").strip() == vmid:
         type_line({"id": vmid, "uuid": identity}, DISK_CHECK)
@@ -1202,10 +1232,10 @@ def main():
     os.umask(0o077)
     if len(sys.argv) > 1:
         require(
-            len(sys.argv) == 3 and sys.argv[1] == "--check-recovery",
-            "Usage: guest.py [--check-recovery VMID]",
+            len(sys.argv) == 3 and sys.argv[1] in ("--check-recovery", "--resume-recovery"),
+            "Usage: guest.py [--check-recovery VMID | --resume-recovery VMID]",
         )
-        return check_recovery(sys.argv[2])
+        return check_recovery(sys.argv[2], resume=sys.argv[1] == "--resume-recovery")
     vendor = preflight()
     data = wizard(vendor)
     if not data:

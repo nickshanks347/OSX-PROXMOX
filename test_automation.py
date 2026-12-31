@@ -51,7 +51,15 @@ plutil() {
     read -r name
     case "$2" in
     TotalSize) if [[ $scenario == size ]]; then echo 99; else echo 68719476736; fi ;;
-    Whole|Writable) echo true ;;
+    WholeDisk|WritableMedia)
+        case "$scenario:$2" in
+            partitionflag:WholeDisk|readonly:WritableMedia) echo 0 ;;
+            missing:WritableMedia) return 1 ;;
+            numeric:*|legacy:*) echo 1 ;;
+            *) echo true ;;
+        esac ;;
+    WritableVolume) echo 0 ;;
+    Writable) echo 1 ;;
     ParentWholeDisk) if [[ $scenario == wrong && $name == */Stage ]]; then echo disk8; else echo disk6; fi ;;
     esac
 }
@@ -70,6 +78,37 @@ dd() {
         )
         return result
 
+    def test_numeric_disk_flags(self):
+        result = self.execute("numeric")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_resume_old_media(self):
+        path = self.work / "auto.sh"
+        current = path.read_text()
+        old = (
+            current[: current.index("for flag in WholeDisk")]
+            + (
+                '[[ $(field "$target" Whole) == true && $(field "$target" Writable) == true ]] || stop "Invalid disk"\n'
+            )
+            + current[current.index('echo "Preparing new') :]
+        )
+        path.write_text(old)
+        self.assertIn("Invalid disk", self.execute("legacy").stderr)
+        # Run the actual in-memory transformation with a printer instead of
+        # bash, then exercise the resulting script against mocked diskutil.
+        cmd = g.RESUME.replace("bash -c ", "echo ", 1).replace(
+            "/Volumes/RECOVERY/auto.sh", str(path)
+        )
+        transformed = subprocess.check_output(["bash", "-c", cmd], text=True)
+        self.assertEqual(path.read_text(), old)
+        path.write_text(transformed)
+        for case in ("partition", "missing", "absent", "duplicate", "readonly", "partitionflag"):
+            self.assertNotEqual(self.execute(case).returncode, 0)
+            self.assertFalse((self.media / "log").exists())
+        result = self.execute("legacy")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.execute("legacy").returncode, 0)
+
     def test_prepare_once(self):
         result = self.execute("ok")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -84,7 +123,16 @@ dd() {
         )
 
     def test_fail_closed(self):
-        for case in ("size", "absent", "duplicate", "partition", "extra"):
+        for case in (
+            "size",
+            "absent",
+            "duplicate",
+            "partition",
+            "extra",
+            "partitionflag",
+            "readonly",
+            "missing",
+        ):
             with self.subTest(case=case):
                 self.assertNotEqual(self.execute(case).returncode, 0)
                 self.assertFalse((self.media / "log").exists())
@@ -198,3 +246,18 @@ dd() {
             with self.assertRaises(RuntimeError):
                 g.check_recovery("456")
             send.assert_called_once()
+
+    def test_resume_confirmation(self):
+        config = (
+            "smbios1: uuid="
+            + self.data["uuid"]
+            + "\n"
+            + "\n".join(f"sata{i}: tank:vm-123-disk-{i},size=80G" for i in range(3))
+        )
+        with patch.object(g, "run", return_value=config), patch.object(
+            g, "type_line"
+        ) as send, patch("builtins.input", side_effect=["123", "RESUME 123"]):
+            g.check_recovery("123", resume=True)
+            send.assert_not_called()
+            g.check_recovery("123", resume=True)
+            send.assert_called_once_with({"id": "123", "uuid": self.data["uuid"]}, g.RESUME)
