@@ -1,6 +1,10 @@
 #!/usr/bin/python3
 """Create one new Proxmox guest. Python 3.11+, standard library only."""
 
+import struct
+import lzma
+import zlib
+import xml.etree.ElementTree as ET
 import fcntl
 import hashlib
 import logging
@@ -164,7 +168,14 @@ def wizard(vendor):
                 f"  Start: {data['start']} / GitHub + Apple downloads / cache {CACHE}\n"
                 "  Temporary mtools if missing. Check memory headroom and MAC uniqueness."
             )
-            answer = input("  Type CREATE to proceed, b to edit or Enter to cancel: ")
+            if release >= 4:
+                print(
+                    "  FULL → host downloads InstallAssistant (experimental, manual Recovery step)"
+                )
+            answer = input("  CREATE → Internet Recovery, b to edit, Enter to cancel › ")
+            if answer == "FULL" and release >= 4:
+                data["full"] = True
+                return data
             if answer == "CREATE":
                 return data
             if answer != "b":
@@ -323,7 +334,306 @@ def personalize(image, work, release, mac):
     run("mcopy", "-o", "-i", drive, cfg, path)
 
 
-def prepare(data, work):
+PART_SIZE = 2 * GIB
+CATALOG = (
+    "https://swscan.apple.com/content/catalogs/others/index-26-15-14-13-12-10.16-10.15-"
+    "10.14-10.13-10.12-10.11-10.10-10.9-mountainlion-lion-snowleopard-leopard.merged-1.sucatalog"
+)
+CURL = ("curl", "-q", "-f", "--proto", "=https", "--connect-timeout", "20", "--retry", "3")
+
+
+def apple_url(url):
+    require(
+        re.fullmatch(r"https?://[a-z0-9.-]+\.apple\.com/[a-zA-Z0-9_./%+-]+", url),
+        "Expected a direct Apple CDN URL without credentials or query string.",
+    )
+    return url.replace("http://", "https://", 1)
+
+
+def metadata(url, work):
+    path = work / "metadata"
+    run(*CURL, "-sS", "--max-filesize", str(64 << 20), "-o", path, apple_url(url))
+    return path.read_bytes()
+
+
+def catalogue_package(major, work):
+    print("Checking the Apple software update catalogue…", flush=True)
+    try:
+        products = plistlib.loads(metadata(CATALOG, work))["Products"]
+    except (RuntimeError, plistlib.InvalidFileException, KeyError) as error:
+        raise RuntimeError(
+            "Apple catalogue unavailable. Retry FULL with a direct Apple URL or use Internet Recovery."
+        ) from error
+    for product in sorted(products.values(), key=lambda p: p["PostDate"], reverse=True):
+        items = product.get("Packages", [])
+        pkg = next((p for p in items if p.get("URL", "").endswith("/InstallAssistant.pkg")), None)
+        if not pkg:
+            continue
+        dist = product.get("Distributions", {})
+        url = dist.get("English") or dist.get("en")
+        if not url:
+            continue
+        try:
+            xml = metadata(url, work)
+        except RuntimeError:
+            continue
+        match = re.search(
+            rb"<key>(?:macOSProductVersion|VERSION)</key>\s*<string>([0-9.]+)</string>", xml
+        )
+        if match and match[1].decode().split(".")[0] == major:
+            print("Selected macOS", match[1].decode())
+            return pkg
+    raise RuntimeError(
+        "No matching full installer. Retry with a direct Apple URL or Internet Recovery."
+    )
+
+
+def select_package(data, work):
+    name, major, *_ = RELEASES[int(data["release"]) - 1]
+    url = input(
+        f"  Apple InstallAssistant.pkg URL for {name} [Enter for Apple catalogue, q cancels] › "
+    ).strip()
+    if url == "q":
+        return None
+    if url:
+        url = apple_url(url)
+        require(url.endswith("/InstallAssistant.pkg"), "Expected InstallAssistant.pkg")
+        header = run(*CURL, "-sSI", url)
+        size = re.search(r"(?im)^content-length:\s*(\d+)", header)
+        require(size, "Apple did not provide a package size.")
+        pkg = {"URL": url, "Size": int(size[1])}
+    else:
+        pkg = catalogue_package(major, work)
+    pkg["URL"] = apple_url(pkg["URL"])
+    size = pkg["Size"]
+    require(GIB < size <= 30 * GIB, "Unexpected installer size.")
+    data["media"] = 5 + (size + GIB - 1) // GIB
+    check_storage(data)
+    print(
+        f"  {pkg['URL']}\n  {size/GIB:.2f} GiB package • {data['media']} GiB sata2 • target unchanged"
+    )
+    print("  Requires a separate Stage volume in the guest and a Recovery Terminal command.")
+    print(
+        "  macOS and Stage share target space. Allow at least 96 GiB on the target for recent versions."
+    )
+    print(f"  Allow {2*size/GIB+12:.1f} GiB free in {CACHE} for a first download.")
+    return pkg if input("  Type CREATE to download and create the VM › ") == "CREATE" else None
+
+
+def verify_chunks(stream, manifest):
+    record = struct.Struct("<I32s")
+    # IntegrityDataURL is delivered over authenticated HTTPS. Validate each
+    # Apple CNKL record against the package, without trusting its chunk sizes.
+    magic, header, version, method, _, count, offset, end = struct.unpack_from(
+        "<4sIBBBxQQQ", manifest
+    )
+    require(
+        (magic, header, version, method, offset) == (b"CNKL", 36, 1, 1, 36)
+        and count
+        and end == offset + record.size * count <= len(manifest),
+        "Invalid Apple integrity data.",
+    )
+    for pos in range(offset, end, record.size):
+        length, digest = record.unpack_from(manifest, pos)
+        require(0 < length <= 64 << 20, "Unexpected Apple chunk size.")
+        part = stream.read(length)
+        require(
+            len(part) == length and hashlib.sha256(part).digest() == digest, "Apple chunk mismatch."
+        )
+    require(not stream.read(1), "Extra data after final Apple chunk.")
+
+
+def file_hash(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def installer(pkg, work):
+    url, size = pkg["URL"], pkg["Size"]
+    key = hashlib.sha256(url.encode()).hexdigest()
+    cached = CACHE / (key + ".pkg")
+    stamp = cached.with_suffix(".sha256")
+    partial = cached.with_suffix(".part")
+    print("Checking installer cache…", flush=True)
+    ready = (
+        cached.is_file()
+        and cached.stat().st_size == size
+        and stamp.is_file()
+        and matches(cached, stamp.read_text())
+    )
+    needed = size + 12 * GIB + (0 if ready else size)
+    require(
+        shutil.disk_usage(CACHE).free >= needed,
+        f"Need {needed/GIB:.1f} GiB free for full installer staging.",
+    )
+    manifest = metadata(pkg["IntegrityDataURL"], work) if pkg.get("IntegrityDataURL") else None
+    path = cached if ready else partial
+    print(
+        "Verifying cached package…" if ready else "Downloading Apple InstallAssistant.pkg…",
+        flush=True,
+    )
+    if not ready and (not partial.exists() or partial.stat().st_size != size):
+        run(
+            *CURL,
+            "-#",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "120",
+            "--max-filesize",
+            str(size),
+            "-C",
+            "-",
+            "-o",
+            partial,
+            url,
+            live=True,
+            timeout=None,
+        )
+    try:
+        require(path.stat().st_size == size, "Incomplete installer.")
+        with path.open("rb") as f:
+            require(f.read(4) == b"xar!", "Expected an Apple XAR package.")
+            f.seek(-512, 2)
+            require(f.read(4) == b"koly", "Missing pkgdmg trailer.")
+            if manifest is not None:
+                f.seek(0)
+                verify_chunks(f, manifest)
+        digest = stamp.read_text() if ready else file_hash(path)
+        if pkg.get("Digest"):
+            expected = pkg["Digest"]
+            with path.open("rb") as f:
+                actual = hashlib.file_digest(f, {20: "sha1", 32: "sha256"}[len(expected)]).digest()
+            require(actual == expected, "Apple package digest mismatch.")
+    except Exception:
+        if not ready:
+            partial.unlink(missing_ok=True)
+        raise
+    if ready:
+        return cached
+    partial.replace(cached)
+    stamp.write_text(digest)
+    return cached
+
+
+def app_archive(package, output):
+    # Read only the app skeleton. Never extract any package paths onto the host.
+    with package.open("rb") as f, output.open("xb") as dst:
+        magic, header, version, packed, raw, _ = struct.unpack(">4sHHQQI", f.read(28))
+        require(
+            magic == b"xar!" and version == 1 and max(packed, raw) <= 16 << 20,
+            "Invalid XAR header.",
+        )
+        f.seek(header)
+        decoder = zlib.decompressobj()
+        xml = decoder.decompress(f.read(packed), raw + 1)
+        require(decoder.eof and len(xml) == raw, "Invalid XAR table.")
+        entry = ET.fromstring(xml).find(".//file[name='Payload']/data")
+        require(entry is not None, "Missing InstallAssistant Payload.")
+        f.seek(header + packed + int(entry.findtext("offset")))
+        remaining = int(entry.findtext("length"))
+        require(12 < remaining < GIB, "Unexpected Payload size.")
+        if f.read(4) != b"pbzx":
+            f.seek(-4, 1)
+            while remaining:
+                block = f.read(min(1 << 20, remaining))
+                require(block, "Truncated installer archive.")
+                dst.write(block)
+                remaining -= len(block)
+            return
+        f.read(8)
+        remaining -= 12
+        while remaining:
+            _, length = struct.unpack(">QQ", f.read(16))
+            require(0 < length <= min(remaining - 16, 64 << 20), "Invalid pbzx record.")
+            block = f.read(length)
+            require(len(block) == length, "Truncated pbzx record.")
+            if block.startswith(b"\xfd7zXZ\x00"):
+                decoder = lzma.LZMADecompressor(memlimit=128 << 20)
+                block = decoder.decompress(block, max_length=64 << 20)
+                require(decoder.eof, "Invalid pbzx compression.")
+            dst.write(block)
+            require(dst.tell() < GIB, "App archive too large.")
+            remaining -= 16 + length
+
+
+RECOVERY_SCRIPT = r"""#!/bin/bash
+set -euo pipefail
+cd /Volumes/RECOVERY
+stage=/Volumes/Stage
+[[ -d "$stage" && ! -e "$stage/LocalInstaller" ]] || {
+    echo "Add a fresh APFS volume named Stage to the new guest target first."
+    exit 1
+}
+mkdir "$stage/LocalInstaller"
+cd "$stage/LocalInstaller"
+echo "Reassembling the Apple package on Stage…"
+cat /Volumes/RECOVERY/IA[0-9][0-9] > InstallAssistant.pkg
+[[ $(stat -f %z InstallAssistant.pkg) == @SIZE@ ]] || { echo "Incomplete package"; exit 1; }
+if command -v shasum >/dev/null; then
+    echo "@SHA@  InstallAssistant.pkg" | shasum -a 256 -c -
+    echo "@APP@  /Volumes/RECOVERY/app.cpio" | shasum -a 256 -c -
+fi
+if command -v pkgutil >/dev/null; then
+    pkgutil --check-signature InstallAssistant.pkg
+fi
+if command -v tar >/dev/null; then
+    tar -xf /Volumes/RECOVERY/app.cpio
+else
+    ditto -x /Volumes/RECOVERY/app.cpio .
+fi
+app="Install macOS @NAME@.app"
+if [[ -d "Applications/$app" ]]; then
+    app="Applications/$app"
+fi
+[[ -x "$app/Contents/MacOS/InstallAssistant" ]] || {
+    echo "Installer does not match the selected release."
+    exit 1
+}
+mkdir -p "$app/Contents/SharedSupport"
+mv InstallAssistant.pkg "$app/Contents/SharedSupport/SharedSupport.dmg"
+echo "Choose the macOS target in the installer. Never select Stage."
+exec "$PWD/$app/Contents/MacOS/InstallAssistant"
+"""
+
+
+def add_installer(data, work, image, package):
+    archive = work / "app.cpio"
+    app_archive(package, archive)
+    script = work / "install.sh"
+    name = RELEASES[int(data["release"]) - 1][0]
+    size = package.stat().st_size
+    script.write_text(
+        RECOVERY_SCRIPT.replace("@NAME@", name)
+        .replace("@SIZE@", str(size))
+        .replace("@APP@", file_hash(archive))
+        .replace("@SHA@", package.with_suffix(".sha256").read_text())
+    )
+    run("mcopy", "-i", image, archive, script, "::/", timeout=900)
+    # A FAT32 file must fit in 32 bits. Reuse one bounded temporary part.
+    part = work / "segment"
+    with package.open("rb") as src:
+        for index in range((size + PART_SIZE - 1) // PART_SIZE):
+            print(
+                f"Staging installer • part {index+1} of {(size+PART_SIZE-1)//PART_SIZE}", flush=True
+            )
+            with part.open("wb") as dst:
+                for offset in range(0, PART_SIZE, 4 << 20):
+                    block = src.read(min(4 << 20, PART_SIZE - offset))
+                    if not block:
+                        break
+                    dst.write(block)
+            run("mcopy", "-i", image, part, f"::/IA{index:02}", timeout=900)
+
+
+def check_storage(data):
+    require(
+        stores().get(data["pool"], 0) >= int(data["disk"]) + data.get("media", 3) + 1,
+        "Storage unavailable or insufficient for target and media.",
+    )
+
+
+def prepare(data, work, package=None):
     mtools(work)
     release = int(data["release"])
     boot = work / "boot.raw"
@@ -337,10 +647,13 @@ def prepare(data, work):
         os.link(file, folder / file.name)
     image = work / "recovery.raw"
     with image.open("xb") as stream:
-        stream.truncate(3 * GIB)
+        stream.truncate(data.get("media", 3) * GIB)
     print("Preparing Recovery FAT32 disk…")
     run("mformat", "-i", image, "-F", "-v", "RECOVERY", "::")
     run("mcopy", "-i", image, "-s", folder, "::/", timeout=900)
+
+    if package:
+        add_installer(data, work, image, package)
 
 
 def hardware(vendor, release):
@@ -361,7 +674,7 @@ def hardware(vendor, release):
 
 def create(data, vendor, work):
     vmid, pool, target = data["id"], data["pool"], data["target"]
-    require(stores().get(pool, 0) >= int(data["disk"]) + 4, "Storage unavailable or space changed.")
+    check_storage(data)
     volumes = run("pvesm", "list", pool, "--vmid", vmid).splitlines()
     require(
         len(volumes) == 1 and volumes[0].startswith("Volid"),
@@ -432,6 +745,12 @@ def create(data, vendor, work):
         f"Erase only the {data['disk']} GiB target ({int(data['disk'])*GIB/1e9:.1f} GB), GUID / APFS."
     )
 
+    if data.get("full"):
+        print(
+            "Add an APFS volume named Stage alongside macOS on the target. In Recovery Terminal run:"
+        )
+        print("  bash /Volumes/RECOVERY/install.sh")
+
 
 def main():
     os.umask(0o077)
@@ -457,7 +776,14 @@ def main():
         require(shutil.disk_usage(CACHE).free >= 7 * GIB, "Need 7 GiB free on cache filesystem.")
         with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
             work = Path(tmp)
-            prepare(data, work)
+            package = None
+            if data.get("full"):
+                pkg = select_package(data, work)
+                if not pkg:
+                    print("Cancelled.")
+                    return
+                package = installer(pkg, work)
+            prepare(data, work, package)
             create(data, vendor, work)
 
 

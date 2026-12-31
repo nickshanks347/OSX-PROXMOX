@@ -1,0 +1,163 @@
+import hashlib
+import io
+import lzma
+from pathlib import Path
+import plistlib
+import struct
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+import zlib
+
+import guest as g
+
+
+def fixture(archive):
+    chunk = lzma.compress(archive)
+    body = b"pbzx" + struct.pack(">QQQ", 1 << 24, len(archive), len(chunk)) + chunk
+    xml = f"<xar><toc><file><name>Payload</name><data><offset>0</offset><length>{len(body)}</length></data></file></toc></xar>".encode()
+    toc = zlib.compress(xml)
+    return (
+        struct.pack(">4sHHQQI", b"xar!", 28, 1, len(toc), len(xml), 0)
+        + toc
+        + body
+        + b"koly"
+        + bytes(508)
+    )
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(g, "CACHE", self.work))
+
+    def test_apple_only(self):
+        self.assertEqual(g.apple_url("http://swcdn.apple.com/a"), "https://swcdn.apple.com/a")
+        for url in [
+            "https://swcdn.apple.com.example.org/file",
+            "file:///root",
+            "https://apple.com@bad.org/pkg",
+            "https://evilapple.com/a",
+        ]:
+            with self.assertRaises(RuntimeError):
+                g.apple_url(url)
+
+    def test_catalogue(self):
+        pkg = {"URL": "http://swcdn.apple.com/a/InstallAssistant.pkg", "Size": 12 * g.GIB}
+        items = {
+            str(n): {
+                "Packages": [dict(pkg, Size=n * g.GIB)],
+                "PostDate": n,
+                "Distributions": {"English": f"https://swdist.apple.com/{n}"},
+            }
+            for n in [12, 13, 14]
+        }
+
+        def metadata(url, work):
+            if url == g.CATALOG:
+                return plistlib.dumps({"Products": items})
+            return f"<key>macOSProductVersion</key><string>{url[-2:]}.1</string>".encode()
+
+        data = dict(release="6", pool="tank", disk="100")
+        with patch.object(g, "metadata", metadata), patch.object(
+            g, "stores", return_value={"tank": 120}
+        ), patch("builtins.input", side_effect=["", "CREATE"]):
+            selected = g.select_package(data, self.work)
+        self.assertEqual(selected["Size"], 13 * g.GIB)
+        self.assertEqual(data["media"], 18)
+        with patch.object(g, "stores", return_value={"tank": 118}), self.assertRaises(RuntimeError):
+            g.check_storage(data)
+
+    def test_manifest(self):
+        body = b"fixture"
+        header = struct.pack("<4sIBBBxQQQ", b"CNKL", 36, 1, 1, 1, 1, 36, 72)
+        data = header + struct.pack("<I32s", len(body), hashlib.sha256(body).digest())
+        g.verify_chunks(io.BytesIO(body), data)
+        for wrong in [body + b"!", body[:-1], b"invalid"]:
+            with self.assertRaises(RuntimeError):
+                g.verify_chunks(io.BytesIO(wrong), data)
+
+    def test_cache_and_corruption(self):
+        body = fixture(b"app")
+        pkg = {
+            "URL": "https://swcdn.apple.com/InstallAssistant.pkg",
+            "Size": len(body),
+            "Digest": hashlib.sha256(body).digest(),
+        }
+
+        def fetch(*cmd, **kwargs):
+            self.assertIn("-C", cmd)
+            Path(cmd[-2]).write_bytes(body)
+
+        with patch.object(g, "run", side_effect=fetch) as curl, patch.object(
+            g.shutil, "disk_usage"
+        ) as usage:
+            usage.return_value.free = 100 * g.GIB
+            cached = g.installer(pkg, self.work)
+            self.assertEqual(g.installer(pkg, self.work), cached)
+            self.assertEqual(curl.call_count, 1)
+            cached.write_bytes(bytes(len(body)))
+            g.installer(pkg, self.work)
+            self.assertEqual(curl.call_count, 2)
+            pkg["Digest"] = bytes(32)
+            with self.assertRaises(RuntimeError):
+                g.installer(pkg, self.work)
+
+    def test_media_and_guest_handoff(self):
+        # Exercise a real FAT32 round trip and Bash helper with a stand-in
+        # executable and tar archive. macOS uses libarchive to read cpio.
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as archive:
+            info = tarfile.TarInfo("Install macOS Ventura.app/Contents/MacOS/InstallAssistant")
+            body = b"#!/bin/bash\necho launched\n"
+            info.mode = 0o755
+            info.size = len(body)
+            archive.addfile(info, io.BytesIO(body))
+        pkg = self.work / "ventura.pkg"
+        pkg.write_bytes(fixture(buf.getvalue()))
+        pkg.with_suffix(".sha256").write_text(g.file_hash(pkg))
+        image = self.work / "fat.raw"
+        with image.open("wb") as f:
+            f.truncate(128 << 20)
+        g.run("mformat", "-i", image, "-F", "::")
+        with patch.object(g, "PART_SIZE", 256):
+            g.add_installer({"release": "6"}, self.work, image, pkg)
+        media = self.work / "RECOVERY"
+        media.mkdir()
+        g.run("mcopy", "-i", image, "::*", media)
+        self.assertGreater(len(list(media.glob("IA*"))), 1)
+        stage = self.work / "Stage"
+        stage.mkdir()
+        script = (
+            (media / "install.sh")
+            .read_text()
+            .replace("/Volumes/", str(self.work) + "/")
+            .replace("stat -f %z", "stat -c %s")
+        )
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("launched", result.stdout)
+        (dmg,) = stage.rglob("SharedSupport.dmg")
+        self.assertEqual(dmg.read_bytes(), pkg.read_bytes())
+        self.assertNotEqual(
+            subprocess.run(["bash", "-c", script], capture_output=True).returncode, 0
+        )
+
+    def test_direct_url_confirmation(self):
+        data = dict(release="6", pool="tank", disk="96")
+        url = "http://swcdn.apple.com/a/InstallAssistant.pkg"
+        with patch.object(
+            g, "run", return_value=f"HTTP/2 200\ncontent-length: {12*g.GIB+1}"
+        ) as curl, patch.object(g, "stores", return_value={"tank": 200}), patch(
+            "builtins.input", side_effect=[url, "", url, "CREATE"]
+        ):
+            self.assertIsNone(g.select_package(data, self.work))
+            self.assertEqual(
+                g.select_package(data, self.work)["URL"],
+                "https://swcdn.apple.com/a/InstallAssistant.pkg",
+            )
+            self.assertEqual(data["media"], 18)
+            self.assertEqual(curl.call_count, 2)
+            self.assertIn("-sSI", curl.call_args.args)

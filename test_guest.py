@@ -246,3 +246,9 @@ class GuestTests(unittest.TestCase):
                 else:
                     with self.assertRaises(RuntimeError):
                         g.preflight()
+
+    def test_full_opt_in(self):
+        data = self.wizard(["6"] + [""] * 10 + ["FULL"])
+        self.assertTrue(data["full"])
+        self.assertEqual(data["release"], "6")
+        self.assertIsNone(self.wizard(["2"] + [""] * 10 + ["FULL"]))

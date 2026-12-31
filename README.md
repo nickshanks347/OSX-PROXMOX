@@ -24,10 +24,32 @@ Alternatively run `./setup` inside a trusted checkout to reuse its pinned assets
 ### Create and install
 
 1. Enter accepts a default. Use **b** to go back or **q** to cancel. Choose a release, free cluster VMID, name, storage, CPU cores, memory, disk size, controller, existing bridge and MAC. The generated MAC is locally administered. Check any custom address for conflicts.
-2. For an i5-12400 with ZFS, start with 4 cores, 8 GiB RAM and 80 GiB on **sata1**. Verify the selected pool and bridge. Leave automatic startup off for inspection. Review the summary and type **CREATE**.
+2. For an i5-12400 with ZFS, start with 4 cores, 8 GiB RAM and 80 GiB on **sata1**. Verify the selected pool and bridge. Leave automatic startup off for inspection. Review the summary and type **CREATE** for Internet Recovery or see **FULL** below.
 3. Open the guest console and start the new guest if stopped. In OpenCore select Recovery or macOS Base System. Press Space if auxiliary entries are hidden.
 4. In Disk Utility select **View → Show All Devices**. Identify the blank physical disk by capacity. Erase only that disk with GUID Partition Map and APFS. Quit Disk Utility and run Reinstall macOS.
 5. During guest restarts select macOS Installer, then the installed system. Keep sata0 attached for OpenCore. Recovery can stay attached.
+
+### Experimental host download (Big Sur through Tahoe)
+
+For a new VM, type **FULL** at the summary instead of CREATE. This stages the large Apple package on the host. You still boot Recovery and launch the local installer manually. The standard Reinstall macOS button can download the entire package again.
+
+1. Select the intended release (for example Ventura), SATA and preferably **96 GiB or more** for the installation target. At the FULL prompt press Enter to search Apple's public catalogue for the newest matching product by posting date. Alternatively paste the complete direct Apple CDN URL ending in `/InstallAssistant.pkg` for that release, such as the one in the Recovery installer log. Check the selected URL, package size and expanded sata2 capacity before typing **CREATE**.
+2. Follow the boot and erase steps above. Name the new APFS target **macOS**. In Disk Utility select that new volume and use **Edit → Add APFS Volume** to add **Stage** in the same container. Leave quotas unset. Stage shares free space with macOS. Never erase the RECOVERY disk.
+3. Quit Disk Utility, open **Utilities → Terminal** in the guest and run the following command.
+
+   ```bash
+   bash /Volumes/RECOVERY/install.sh
+   ```
+
+4. Wait while the helper reassembles the package and opens the installer. Choose **macOS** as the destination. Keep Stage and sata2 intact through every restart. Only after confirming a successful boot can you optionally remove the temporary Stage volume in guest Disk Utility. Check the name and contents first.
+
+**Space and cache.** For a package of N GiB allow 2 × N + 12 GiB free under /var/cache on the first run and N + 12 GiB on cache hits. VM storage needs the requested target plus N rounded up + 6 GiB for media and firmware. Budget for both allocations if they share a filesystem. For example a 12 GiB package needs 36 GiB of host scratch/cache headroom and an 18 GiB allowance on VM storage beyond the target. The package stays in the private cache keyed by URL. A repeated request resumes a partial download where the CDN supports byte ranges. The wizard still contacts Apple for metadata.
+
+**Checks.** Catalogue downloads use HTTPS and check supplied package digests and chunk hashes against Apple's HTTPS integrity data when present. The host does not independently authenticate the chunklist signature for InstallAssistant. Direct URLs skip catalogue matching and its checks. They depend on HTTPS, size and package structure, with a local SHA-256 for cache reuse. The helper checks hashes with shasum and the package signature with pkgutil when those tools are available in Recovery. Do not bypass signature failures.
+
+**How it works.** The host reads the XAR archive table, decodes the installer app payload where needed and splits the original package into 2 GiB pieces on the enlarged FAT32 Recovery disk. The guest reconstructs the app on Stage with the entire package as Contents/SharedSupport/SharedSupport.dmg. This follows the [SlickStick Intel media research](https://github.com/mjevange/slickstick/blob/main/docs/intel.md) and uses the [Recovery app launch approach](https://github.com/trihutama/macdmg-on-recovery). No USB device, host mount, network share or host service is needed.
+
+**Limitations.** This is experimental. Apple may still require network access. Only synthetic packages have been tested here. Apple catalogue access returned HTTP 403 in the development environment. A direct URL must match the Recovery release and support an HTTPS HEAD request. If RECOVERY is missing, check `diskutil list` and mount the FAT32 volume in Disk Utility. If extraction tools are missing, the app is rejected or the local installer fails, quit it and use Internet Recovery from the same VM. The helper refuses to overwrite an existing Stage/LocalInstaller directory. It does not resume an interrupted guest extraction. No existing VM is retrofitted.
 
 ## Compatibility
 
@@ -53,7 +75,7 @@ The second prototype moved the target to Q35 SATA/AHCI. This wizard uses that la
    qm config 123
    qm showcmd 123 --pretty
    ```
-   Expect sata0 (96 MiB OpenCore), sata2 (3 GiB Recovery), efidisk0 (firmware variables) and sata1 (requested size). Check for a backing volume and an attached QEMU disk device. An unused volume, CD-ROM or missing device points to a configuration problem. Boot order alone does not attach disks.
+   Expect sata0 (96 MiB OpenCore), sata2 (3 GiB Recovery or larger with FULL), efidisk0 (firmware variables) and sata1 (requested size). Check for a backing volume and an attached QEMU disk device. An unused volume, CD-ROM or missing device points to a configuration problem. Boot order alone does not attach disks.
 2. In Recovery Terminal run `diskutil list`. A 64 GiB disk is about **68.7 GB**. If listed, show all devices in Disk Utility. Never assume disk0 is the target. If uncertain, stop before erasing.
 3. If the target is absent from diskutil but attached in QEMU, check `ioreg -p IOService -w0 | grep -Ei 'AHCI|VirtIO|BlockStorage'`. Try a separate fresh SATA guest if the failed attempt used VirtIO. If SATA also fails, record the PVE and Recovery versions, CPU, controller and redacted disk lines. Do not delete or reassign existing volumes to experiment.
 
@@ -71,6 +93,7 @@ Run from the checkout with Python 3.11+, ShellCheck and mtools. No root or Proxm
 
 ```bash
 shellcheck setup install.sh
+python3 -B -c 'import guest; print(guest.RECOVERY_SCRIPT)' | shellcheck -
 python3 -B -m unittest -v
 ```
 
