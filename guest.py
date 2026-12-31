@@ -1017,9 +1017,50 @@ def send_keys(data, groups):
 
 
 def type_line(data, line):
-    keys = {" ": "spc", "/": "slash"}
-    groups = [(["shift"] if c.isupper() else []) + [keys.get(c, c.lower())] for c in line]
+    keys = {
+        " ": "spc",
+        "/": "slash",
+        "-": "minus",
+        "'": "apostrophe",
+        ";": "semicolon",
+        "\\": "backslash",
+    }
+    shifted = {
+        "$": "4",
+        "(": "9",
+        ")": "0",
+        "^": "6",
+        "{": "bracket_left",
+        "}": "bracket_right",
+        "|": "backslash",
+    }
+    groups = []
+    for c in line:
+        key = shifted.get(c, keys.get(c, c.lower()))
+        groups.append((["shift"] if c.isupper() or c in shifted else []) + [key])
     send_keys(data, groups + [["ret"]])
+
+
+DISK_CHECK = (
+    r"for d in $(diskutil list physical | awk '/^\/dev/ {print $1}'); do echo $d; "
+    r"diskutil info -plist $d | plutil -p - | grep -Ei 'whole|writ|readonly|totalsize'; done"
+)
+
+
+def check_recovery(vmid):
+    require(number(100, 999999999)(vmid), "Invalid VMID.")
+    config = run("qm", "config", vmid)
+    match = re.search(r"^smbios1: .*?uuid=([a-fA-F0-9-]{36})", config, re.M)
+    require(
+        match
+        and all(re.search(rf"^sata{i}: [^,:]+:.*vm-{vmid}-disk-", config, re.M) for i in range(3)),
+        "Expected a guest UUID and three dedicated SATA disks.",
+    )
+    identity = str(uuid.UUID(match[1]))
+    print(f"VM {vmid}: open Recovery Terminal at an empty prompt. This will type:\n{DISK_CHECK}")
+    if input(f"Type {vmid} to confirm this console › ").strip() == vmid:
+        type_line({"id": vmid, "uuid": identity}, DISK_CHECK)
+        print("Read the disk flags in the guest console.")
 
 
 def automate(data, work):
@@ -1159,6 +1200,12 @@ def create(data, vendor, work):
 
 def main():
     os.umask(0o077)
+    if len(sys.argv) > 1:
+        require(
+            len(sys.argv) == 3 and sys.argv[1] == "--check-recovery",
+            "Usage: guest.py [--check-recovery VMID]",
+        )
+        return check_recovery(sys.argv[2])
     vendor = preflight()
     data = wizard(vendor)
     if not data:

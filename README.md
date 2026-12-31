@@ -107,6 +107,9 @@ The second prototype moved the target to Q35 SATA/AHCI. This wizard uses that la
 
 ## Safety and diagnostics
 
+If automatic preparation stops before formatting, leave the guest at an empty Recovery Terminal prompt with a US keyboard layout. From a Proxmox SSH session in a reviewed checkout, run `/usr/bin/python3 -I guest.py --check-recovery 402` with your own VMID. Check the selected console and enter the VMID to confirm. This types a fixed read-only disk inspection command in the running guest and displays its results there. It requires the UUID and three SATA disks created by FULL. Leave the keyboard idle until the prompt returns.
+
+
 - One [qm create](https://pve.proxmox.com/pve-docs/qm.1.html) imports the prepared disks and requests optional startup. The wizard rechecks the cluster ID and rejects existing volumes for that ID on the selected storage. It reads back the attachments and target size. It never calls guest deletion, modifies another guest or edits host networking, boot parameters, modules, APT sources or the web UI. No host restart or package installation is performed.
 - Temporary work is private and removed on normal exit or handled errors. If creation or startup fails, inspect the PVE task log and guest state before retrying. Partial allocations may remain. There is deliberately no automatic destructive rollback.
 - The root-only cache at `/var/cache/osx-proxmox` holds verified downloads, a lock and `create.log`. Keep the log private. For stale Recovery media, move only the corresponding recovery-VERSION directory aside while idle. GitHub assets are pinned by commit and SHA-256. The upstream Apple discovery protocol uses HTTP. The helper checks Apple's signed chunklist and every DMG chunk, including on cache reuse. Signatures do not establish freshness.

@@ -180,3 +180,21 @@ dd() {
                     offset = (j * 800 + start) * 3
                     blank[offset : offset + width * 3] = bytes((10, 170, 230)) * width
         self.assertTrue(g.recovery_menu((800, 600, blank)))
+
+    def test_disk_check_confirmation(self):
+        config = (
+            "smbios1: uuid="
+            + self.data["uuid"]
+            + "\n"
+            + "\n".join(f"sata{i}: tank:vm-123-disk-{i},size=80G" for i in range(3))
+        )
+        with patch.object(g, "run", return_value=config), patch.object(
+            g, "type_line"
+        ) as send, patch("builtins.input", side_effect=["no", "123"]):
+            g.check_recovery("123")
+            send.assert_not_called()
+            g.check_recovery("123")
+            send.assert_called_once_with({"id": "123", "uuid": self.data["uuid"]}, g.DISK_CHECK)
+            with self.assertRaises(RuntimeError):
+                g.check_recovery("456")
+            send.assert_called_once()
