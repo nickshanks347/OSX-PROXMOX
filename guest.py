@@ -1,6 +1,9 @@
 #!/usr/bin/python3
 """Create one new Proxmox guest. Python 3.11+, standard library only."""
 
+from contextlib import contextmanager
+import json
+import socket
 import struct
 import lzma
 import zlib
@@ -170,13 +173,22 @@ def wizard(vendor):
             )
             if release >= 4:
                 print(
-                    "  FULL → host downloads InstallAssistant (experimental, manual Recovery step)"
+                    "  FULL      Start VM + automate Recovery (experimental, SATA)\n"
+                    "  ASSISTED  Run one command in Recovery (SATA)\n"
+                    "  MANUAL    Local installer with manual Disk Utility setup"
                 )
-            answer = input("  CREATE → Internet Recovery, b to edit, Enter to cancel › ")
-            if answer == "FULL" and release >= 4:
-                data["full"] = True
+            answer = (
+                input("  DIY or CREATE → Internet Recovery, b to edit, Enter to cancel › ")
+                .strip()
+                .upper()
+            )
+            if answer in ("FULL", "ASSISTED", "MANUAL") and release >= 4:
+                if answer != "MANUAL" and data["target"] != "sata1":
+                    print("  Select sata1 for automatic preparation, or use MANUAL.")
+                    continue
+                data.update(full=True, mode=answer)
                 return data
-            if answer == "CREATE":
+            if answer in ("DIY", "CREATE"):
                 return data
             if answer != "b":
                 return None
@@ -412,11 +424,27 @@ def select_package(data, work):
     print(
         f"  {pkg['URL']}\n  {size/GIB:.2f} GiB package • {data['media']} GiB sata2 • target unchanged"
     )
-    print("  Requires a separate Stage volume in the guest and a Recovery Terminal command.")
+    if data.get("mode") in ("FULL", "ASSISTED"):
+        print(
+            "  Automatic guest disk preparation and installation. Keep the console idle in FULL mode."
+        )
+    else:
+        print("  Requires a separate Stage volume in the guest and a Recovery Terminal command.")
     print(
         "  macOS and Stage share target space. Allow at least 96 GiB on the target for recent versions."
     )
     print(f"  Allow {2*size/GIB+12:.1f} GiB free in {CACHE} for a first download.")
+    if data.get("mode") in ("FULL", "ASSISTED"):
+        if data["mode"] == "FULL":
+            print("  FULL starts the VM now, even if you previously selected n.")
+            data["start"] = "y"
+        print(
+            f"  {data['mode']} will erase only VM {data['id']}'s newly marked {data['disk']} GiB SATA target, "
+            "create macOS + Stage and run startosinstall --agreetolicense.\n"
+            "  Review the Apple software licence at https://www.apple.com/legal/sla/ before accepting."
+        )
+        if input("  Type AGREE to accept the licence and authorize guest formatting › ") != "AGREE":
+            return None
     return pkg if input("  Type CREATE to download and create the VM › ") == "CREATE" else None
 
 
@@ -643,6 +671,83 @@ def app_archive(package, output):
             remaining -= 16 + length
 
 
+# Bash 3.2, executed only inside Recovery.
+PROVISION = r"""#!/bin/bash
+set -euo pipefail
+export LC_ALL=C
+cd /Volumes/RECOVERY
+stop() { echo "Stopped: $*" >&2; exit 1; }
+trap 'echo "Installation stopped at line $LINENO. Check diskutil list." >&2' ERR
+for tool in diskutil plutil dd awk; do
+    command -v "$tool" >/dev/null || stop "Missing $tool"
+done
+field() { diskutil info -plist "$1" | plutil -extract "$2" raw -o - -; }
+claim() {
+    [[ $(field "$1" TotalSize) == "@BYTES@" ]] || return 1
+    [[ $(dd if="$1" bs=512 count=1 2>/dev/null) == "@CLAIM@" ]]
+}
+[[ ! -e /Volumes/macOS && ! -e /Volumes/Stage ]] || stop "macOS or Stage already exists"
+disks=$(diskutil list physical | awk '/^\/dev\/disk[0-9]+ / {print $1}')
+count=0
+target=
+for d in $disks; do
+    count=$((count+1))
+    if claim "$d"; then
+        [[ -z "$target" ]] || stop "Duplicate target marker"
+        target=$d
+    fi
+done
+[[ $count == 3 && -n "$target" ]] || stop "Expected three physical disks and one fresh marked target"
+layout=$(diskutil list "$target")
+[[ "$layout" == *"$target"* && ! "$layout" =~ disk[0-9]+s[0-9]+ ]] || stop "Unexpected partitions"
+[[ $(field "$target" Whole) == true && $(field "$target" Writable) == true ]] || stop "Invalid disk"
+echo "Preparing new @GIB@ GiB disk $target for VM @ID@"
+claim "$target" || stop "Target changed"
+diskutil eraseDisk APFS macOS GPT "$target"
+container=$(field /Volumes/macOS ParentWholeDisk)
+[[ $container =~ ^disk[0-9]+$ ]] || stop "Expected an APFS container"
+stores=$(diskutil apfs list "$container")
+[[ "$stores" =~ ${target#/dev/}s2([^0-9]|$) ]] || stop "Unexpected APFS physical store"
+diskutil apfs addVolume "$container" APFS Stage
+[[ $(field /Volumes/Stage ParentWholeDisk) == "$container" ]] || stop "Wrong Stage volume"
+[[ $(field /Volumes/macOS ParentWholeDisk) == "$container" ]] || stop "Wrong macOS volume"
+exec bash /Volumes/RECOVERY/install.sh unattended
+"""
+
+GATE = r"""#!/bin/bash
+set -eu
+echo "Waiting for OSX-PROXMOX…"
+printf '@BANDS@\033[0m\n'
+read -r -t 35 answer || exit 1
+[[ $answer == "@ANSWER@" ]] || exit 1
+exec bash /Volumes/RECOVERY/auto.sh
+"""
+
+
+def provision_media(data, work, image):
+    claim = secrets.token_hex(256)
+    capacity = int(data["disk"]) * GIB
+    # Sparse, never mounted. Only qm create imports this fresh file.
+    with (work / "target.raw").open("xb") as disk:
+        disk.write(claim.encode("ascii"))
+        disk.truncate(capacity)
+    script = PROVISION.replace("@CLAIM@", claim).replace("@BYTES@", str(capacity))
+    script = script.replace("@GIB@", data["disk"]).replace("@ID@", data["id"])
+    (work / "auto.sh").write_text(script)
+    files = [work / "auto.sh"]
+    if data["mode"] == "FULL":
+        data["uuid"] = str(uuid.uuid4())
+        data["answer"] = secrets.token_hex(6)
+        # Alternating colours, randomized run widths in character cells.
+        data["widths"] = [secrets.choice((2, 5)) for _ in range(12)]
+        bands = "".join(
+            r"\033[4" + str(1 + i % 2) + "m" + " " * n for i, n in enumerate(data["widths"])
+        )
+        (work / "go").write_text(GATE.replace("@BANDS@", bands).replace("@ANSWER@", data["answer"]))
+        files.append(work / "go")
+    run("mcopy", "-i", image, *files, "::/")
+
+
 RECOVERY_SCRIPT = r"""#!/bin/bash
 set -euo pipefail
 cd /Volumes/RECOVERY
@@ -678,6 +783,13 @@ fi
 }
 mkdir -p "$app/Contents/SharedSupport"
 mv InstallAssistant.pkg "$app/Contents/SharedSupport/SharedSupport.dmg"
+if [[ ${1:-} == unattended ]]; then
+    echo "Launching macOS installation. The guest will restart."
+    if "$PWD/$app/Contents/Resources/startosinstall" --volume /Volumes/macOS --agreetolicense; then
+        exit 0
+    fi
+    echo "Automatic installation failed. Opening the local installer instead."
+fi
 echo "Choose the macOS target in the installer. Never select Stage."
 exec "$PWD/$app/Contents/MacOS/InstallAssistant"
 """
@@ -740,6 +852,8 @@ def prepare(data, work, package=None):
 
     if package:
         add_installer(data, work, image, package)
+        if data.get("mode") in ("FULL", "ASSISTED"):
+            provision_media(data, work, image)
 
 
 def hardware(vendor, release):
@@ -758,6 +872,153 @@ def hardware(vendor, release):
     )
 
 
+# Use short connections to PVE's local monitor. Bind every input batch to
+# the newly created machine, even if its numeric VMID has been recycled.
+@contextmanager
+def monitor(data):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(4)
+        sock.connect("/run/qemu-server/" + data["id"] + ".qmp")
+        with sock.makefile("rb") as stream:
+            require("QMP" in json.loads(stream.readline()), "Invalid monitor greeting.")
+
+            def request(command, **arguments):
+                sock.sendall(
+                    json.dumps({"execute": command, "arguments": arguments}).encode() + b"\n"
+                )
+                while True:
+                    reply = json.loads(stream.readline())
+                    if "event" not in reply:
+                        require("return" in reply, f"QMP {command} failed: {reply.get('error')}")
+                        return reply["return"]
+
+            request("qmp_capabilities")
+            identity = request("query-uuid")["UUID"]
+            require(identity.lower() == data["uuid"], "Unexpected guest UUID. No input sent.")
+            yield request
+
+
+def frame(data, work):
+    path = work / "screen.ppm"
+    with monitor(data) as request:
+        request("screendump", filename=str(path), format="ppm")
+    with path.open("rb") as f:
+        require(f.readline() == b"P6\n", "Unexpected screenshot format.")
+        width, height = map(int, f.readline().split())
+        require(
+            f.readline() == b"255\n" and 0 < width <= 4096 and 0 < height <= 4096,
+            "Unexpected display size.",
+        )
+        pixels = f.read(width * height * 3)
+    path.unlink()
+    require(len(pixels) == width * height * 3, "Incomplete screenshot.")
+    return width, height, pixels
+
+
+def recovery_menu(screen):
+    # Look for the four vertically aligned utility icons with text beside
+    # them on the central panel. No OCR, screenshot storage or remote VNC.
+    w, h, pixels = screen
+    for scale in (1, 2):
+        if w < 540 * scale or h < 440 * scale:
+            continue
+
+        def sample(x, y):
+            offset = (y * w + w // 2 + x * scale) * 3
+            return pixels[offset : offset + 3]
+
+        rows = []
+        for y in range(0, h, 4 * scale):
+            icon = [sample(x, y) for x in range(-212, -128, 4)]
+            text = [sample(x, y) for x in range(-128, 140, 4)]
+            rows.append(
+                (
+                    sum(max(p) > 105 for p in icon) >= 4,
+                    any(max(p) - min(p) > 50 for p in icon),
+                    any(max(p) > 110 for p in text) and sum(max(p) < 100 for p in text) > 35,
+                )
+            )
+        for pitch in range(19, 27):
+            for top in range(2, len(rows) - 3 * pitch - 12):
+                if not rows[top][0]:
+                    continue
+                blocks = [rows[i : i + 12] for i in range(top, top + 4 * pitch, pitch)]
+                if (
+                    all(sum(r[0] for r in b) >= 7 and sum(r[2] for r in b) >= 2 for b in blocks)
+                    and sum(any(r[1] for r in b) for b in blocks) >= 2
+                    and all(not rows[top + i * pitch + 16][0] for i in range(3))
+                ):
+                    return True
+    return False
+
+
+def bands_visible(screen, widths):
+    # The one-time guest gate prints a red/green barcode using ANSI backgrounds.
+    w, h, pixels = screen
+    for y in range(0, h, 5):
+        runs = []
+        for x in range(0, w, 2):
+            offset = (y * w + x) * 3
+            r, g, b = pixels[offset : offset + 3]
+            colour = 1 if r > max(g, b) + 45 else 2 if g > max(r, b) + 35 else 0
+            if runs and colour == runs[-1][0]:
+                runs[-1][1] += 2
+            else:
+                runs.append([colour, 2])
+        for i in range(len(runs) - len(widths) + 1):
+            part = runs[i : i + len(widths)]
+            if any(c != 1 + j % 2 for j, (c, _) in enumerate(part)):
+                continue
+            cell = sum(n for _, n in part) / sum(widths)
+            if 4 <= cell <= 26 and all(abs(n - k * cell) <= 3 for (_, n), k in zip(part, widths)):
+                return True
+    return False
+
+
+def send_keys(data, groups):
+    with monitor(data) as request:
+        for group in groups:
+            request(
+                "send-key",
+                keys=[{"type": "qcode", "data": code} for code in group],
+                **{"hold-time": 50},
+            )
+            time.sleep(0.12)
+
+
+def type_line(data, line):
+    keys = {" ": "spc", "/": "slash"}
+    groups = [(["shift"] if c.isupper() else []) + [keys.get(c, c.lower())] for c in line]
+    send_keys(data, groups + [["ret"]])
+
+
+def automate(data, work):
+    print("Waiting up to 12 minutes for Recovery. Leave the guest keyboard idle.", flush=True)
+    deadline = time.monotonic() + 720
+    while time.monotonic() < deadline:
+        time.sleep(5)
+        if recovery_menu(frame(data, work)):
+            time.sleep(2)
+            if recovery_menu(frame(data, work)):
+                break
+    else:
+        raise RuntimeError("Recovery menu not recognized.")
+    print("Opening Recovery Terminal…", flush=True)
+    send_keys(data, [["shift", "meta_l", "t"]])
+    time.sleep(7)
+    require(not recovery_menu(frame(data, work)), "Terminal did not open.")
+    type_line(data, "bash /Volumes/RECOVERY/go")
+    for _ in range(10):
+        time.sleep(1)
+        if bands_visible(frame(data, work), data["widths"]):
+            type_line(data, data["answer"])
+            print(
+                "Sent one-time authorization. Watch the VM console for installer progress and guest restarts."
+            )
+            return
+    raise RuntimeError("Recovery script did not acknowledge the launch. No authorization sent.")
+
+
 def create(data, vendor, work):
     vmid, pool, target = data["id"], data["pool"], data["target"]
     check_storage(data)
@@ -766,6 +1027,17 @@ def create(data, vendor, work):
         len(volumes) == 1 and volumes[0].startswith("Volid"),
         "Existing volumes found for this ID. Choose another VMID.",
     )
+    automated = data.get("mode") in ("FULL", "ASSISTED")
+    target_spec = f"{pool}:{data['disk']},discard=on"
+    identity = []
+    if automated:
+        require(
+            target == "sata1" and (work / "target.raw").stat().st_size == int(data["disk"]) * GIB,
+            "Missing marked SATA target.",
+        )
+        target_spec = f"{pool}:0,import-from={work}/target.raw,discard=on"
+        if data["mode"] == "FULL":
+            identity = ["--smbios1", "uuid=" + data["uuid"]]
     available(vmid)
     print(f"Creating VM {vmid}… If interrupted, inspect its state before retrying.")
     run(
@@ -805,7 +1077,8 @@ def create(data, vendor, work):
         "--sata2",
         f"{pool}:0,import-from={work}/recovery.raw",
         "--" + target,
-        f"{pool}:{data['disk']},discard=on",
+        target_spec,
+        *identity,
         "--start",
         "1" if data["start"] == "y" else "0",
         live=True,
@@ -826,6 +1099,22 @@ def create(data, vendor, work):
         size and int(size[1]) * 1024 ** "MGT".index(size[2]) == int(data["disk"]) * 1024,
         f"VM {vmid}: verify target capacity manually before installing.",
     )
+    if automated:
+        print(f"VM {vmid} created. Keep all three disks. Do not format the marked target manually.")
+        if data["mode"] == "FULL":
+            try:
+                automate(data, work)
+                return
+            except (RuntimeError, OSError, ValueError, KeyError) as error:
+                logging.exception("Automatic Recovery handoff stopped")
+                print(
+                    f"Automatic input stopped: {error} Check the console. If installation has begun, leave it running."
+                )
+        print(
+            "In Recovery → Utilities → Terminal, only if setup has not started, run:\n"
+            "  bash /Volumes/RECOVERY/auto.sh"
+        )
+        return
     print(
         f"VM {vmid} created. Keep sata0. Recovery → Disk Utility → View → Show All Devices.\n"
         f"Erase only the {data['disk']} GiB target ({int(data['disk'])*GIB/1e9:.1f} GB), GUID / APFS."

@@ -106,6 +106,12 @@ class InstallerTests(unittest.TestCase):
                 g.installer(pkg, self.work)
 
     def test_media_and_guest_handoff(self):
+        self.media_handoff(False)
+
+    def test_startosinstall(self):
+        self.media_handoff(True)
+
+    def media_handoff(self, unattended):
         # Exercise a real FAT32 round trip and Bash helper with a stand-in
         # executable and tar archive. macOS uses libarchive to read cpio.
         buf = io.BytesIO()
@@ -115,6 +121,11 @@ class InstallerTests(unittest.TestCase):
             info.mode = 0o755
             info.size = len(body)
             archive.addfile(info, io.BytesIO(body))
+            tool = tarfile.TarInfo("Install macOS Ventura.app/Contents/Resources/startosinstall")
+            tool.mode = 0o755
+            body = b'#!/bin/bash\necho "$@"\n'
+            tool.size = len(body)
+            archive.addfile(tool, io.BytesIO(body))
         pkg = self.work / "ventura.pkg"
         pkg.write_bytes(fixture(buf.getvalue()))
         pkg.with_suffix(".sha256").write_text(g.file_hash(pkg))
@@ -136,9 +147,16 @@ class InstallerTests(unittest.TestCase):
             .replace("/Volumes/", str(self.work) + "/")
             .replace("stat -f %z", "stat -c %s")
         )
-        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        args = ["bash", "-c", script, "install.sh"]
+        if unattended:
+            args.append("unattended")
+        result = subprocess.run(args, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("launched", result.stdout)
+        if unattended:
+            self.assertIn(f"--volume {self.work}/macOS --agreetolicense", result.stdout)
+            self.assertNotIn("launched", result.stdout)
+        else:
+            self.assertIn("launched", result.stdout)
         (dmg,) = stage.rglob("SharedSupport.dmg")
         self.assertEqual(dmg.read_bytes(), pkg.read_bytes())
         self.assertNotEqual(

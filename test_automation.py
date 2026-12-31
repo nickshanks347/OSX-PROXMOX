@@ -1,0 +1,182 @@
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import guest as g
+from test_guest import DATA
+
+
+class AutomationTests(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.data = dict(DATA, mode="FULL", full=True, start="y")
+        self.media = self.work / "RECOVERY"
+        self.media.mkdir()
+        with patch.object(g, "run"):
+            g.provision_media(self.data, self.work, self.work / "recovery.raw")
+        with (self.work / "target.raw").open("rb") as disk:
+            self.claim = disk.read(512).decode()
+        self.assertEqual(len(self.claim), 512)
+        self.assertEqual((self.work / "target.raw").stat().st_size, 64 * g.GIB)
+
+    def execute(self, scenario):
+        # Replace device access entirely. No actual diskutil or device reads.
+        script = (self.work / "auto.sh").read_text().replace("/Volumes/", str(self.work) + "/")
+        (self.media / "install.sh").write_text('echo "installer $1" >> log\n')
+        mocks = r"""
+diskutil() {
+    case "$1" in
+    list)
+        if [[ "$2" == physical ]]; then
+            printf '/dev/disk%s (internal, physical):\n' 2 0 7
+            if [[ $scenario == extra ]]; then echo '/dev/disk9 (external, physical):'; fi
+        else
+            echo "$2"
+            if [[ $scenario == partition ]]; then echo 'disk7s1'; fi
+        fi ;;
+    info) echo "$3" ;;
+    eraseDisk) echo "$*" >> log; touch used ;;
+    apfs)
+        if [[ $2 == list ]]; then echo 'Physical Store disk7s2'
+        else echo "$*" >> log; fi ;;
+    *) exit 99 ;;
+    esac
+}
+plutil() {
+    read -r name
+    case "$2" in
+    TotalSize) if [[ $scenario == size ]]; then echo 99; else echo 68719476736; fi ;;
+    Whole|Writable) echo true ;;
+    ParentWholeDisk) if [[ $scenario == wrong && $name == */Stage ]]; then echo disk8; else echo disk6; fi ;;
+    esac
+}
+dd() {
+    if [[ ! -e used && $scenario != absent && ( "$1" == if=/dev/disk7 || $scenario == duplicate ) ]]; then
+        printf '%s' "$marker"
+    fi
+}
+"""
+        result = subprocess.run(
+            ["bash", "-c", mocks + script],
+            cwd=self.work,
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, scenario=scenario, marker=self.claim),
+        )
+        return result
+
+    def test_prepare_once(self):
+        result = self.execute("ok")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.execute("ok").returncode, 0)
+        self.assertEqual(
+            (self.media / "log").read_text().splitlines(),
+            [
+                "eraseDisk APFS macOS GPT /dev/disk7",
+                "apfs addVolume disk6 APFS Stage",
+                "installer unattended",
+            ],
+        )
+
+    def test_fail_closed(self):
+        for case in ("size", "absent", "duplicate", "partition", "extra"):
+            with self.subTest(case=case):
+                self.assertNotEqual(self.execute(case).returncode, 0)
+                self.assertFalse((self.media / "log").exists())
+
+    def test_wrong_container(self):
+        self.assertNotEqual(self.execute("wrong").returncode, 0)
+        self.assertNotIn("installer", (self.media / "log").read_text())
+
+    def test_wrong_vm(self):
+        with patch.object(g.socket, "socket") as factory:
+            sock = factory.return_value.__enter__.return_value
+            sock.makefile.return_value = io.BytesIO(
+                b'{"QMP":{}}\n{"return":{}}\n{"return":{"UUID":"other"}}\n'
+            )
+            with self.assertRaisesRegex(RuntimeError, "UUID"):
+                g.type_line(self.data, "test")
+            self.assertEqual(
+                [json.loads(c.args[0])["execute"] for c in sock.sendall.call_args_list],
+                ["qmp_capabilities", "query-uuid"],
+            )
+
+    def test_gate_refuses_bad_answer(self):
+        script = (
+            (self.work / "go")
+            .read_text()
+            .replace("/Volumes/RECOVERY/auto.sh", str(self.work / "fake"))
+        )
+        (self.work / "fake").write_text("echo launched")
+        for answer in ("wrong", self.data["answer"]):
+            result = subprocess.run(
+                ["bash", "-c", script], input=answer + "\n", capture_output=True, text=True
+            )
+            self.assertEqual("launched" in result.stdout, answer == self.data["answer"])
+
+    def test_barcode(self):
+        widths = [2, 5] * 6
+        row = b"".join(
+            (b"\xbb\x00\x00" if i % 2 == 0 else b"\x00\xbb\x00") * (8 * n)
+            for i, n in enumerate(widths)
+        )
+        screen = (len(row) // 3, 20, row * 20)
+        self.assertTrue(g.bands_visible(screen, widths))
+        self.assertFalse(g.bands_visible(screen, widths[::-1]))
+
+    def test_no_handshake_no_authorization(self):
+        with patch.object(g, "frame", return_value=(1, 1, b"abc")), patch.object(
+            g, "recovery_menu", side_effect=[True, True, False]
+        ), patch.object(g.time, "sleep"), patch.object(g, "send_keys"), patch.object(
+            g, "type_line"
+        ) as entered:
+            with self.assertRaisesRegex(RuntimeError, "No authorization"):
+                g.automate(self.data, self.work)
+            entered.assert_called_once_with(self.data, "bash /Volumes/RECOVERY/go")
+
+    def test_qm_import(self):
+        config = "sata0: tank:boot,size=96M\nsata1: tank:target,size=64G\nsata2: tank:rec,size=17G"
+        with patch.object(
+            g, "run", side_effect=["Volid Format Type Size VMID", "", "", config]
+        ) as run, patch.object(g, "check_storage"), patch.object(g, "automate") as start:
+            g.create(self.data, "Intel", self.work)
+            args = run.call_args_list[2].args
+            self.assertIn(f"tank:0,import-from={self.work}/target.raw,discard=on", args)
+            self.assertIn("uuid=" + self.data["uuid"], args)
+            start.assert_called_once()
+
+    def test_requires_explicit_consent(self):
+        package = dict(URL="https://swcdn.apple.com/InstallAssistant.pkg", Size=12 * g.GIB)
+        with patch.object(g, "catalogue_package", return_value=package), patch.object(
+            g, "check_storage"
+        ), patch("builtins.input", side_effect=["", "CREATE"]):
+            self.assertIsNone(g.select_package(self.data, self.work))
+
+    def test_verified_handoff(self):
+        with patch.object(g, "frame", return_value=(1, 1, b"abc")), patch.object(
+            g, "recovery_menu", side_effect=[True, True, False]
+        ), patch.object(g.time, "sleep"), patch.object(g, "send_keys"), patch.object(
+            g, "bands_visible", return_value=True
+        ), patch.object(
+            g, "type_line"
+        ) as entered:
+            g.automate(self.data, self.work)
+            self.assertEqual(
+                [item.args[1] for item in entered.call_args_list],
+                ["bash /Volumes/RECOVERY/go", self.data["answer"]],
+            )
+
+    def test_screen_detection(self):
+        blank = bytearray(800 * 600 * 3)
+        self.assertFalse(g.recovery_menu((800, 600, blank)))
+        for y in range(100, 470, 94):
+            for j in range(y, y + 48):
+                for start, width in ((200, 50), (300, 90)):
+                    offset = (j * 800 + start) * 3
+                    blank[offset : offset + width * 3] = bytes((10, 170, 230)) * width
+        self.assertTrue(g.recovery_menu((800, 600, blank)))
