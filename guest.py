@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Create one new Proxmox guest. Python 3.11+, standard library only."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import socket
 import struct
@@ -21,6 +21,7 @@ import select
 import shutil
 import subprocess
 import sys
+import threading
 import termios
 import tty
 import tempfile
@@ -56,6 +57,143 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def amount(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def meter(label, done, total, speed, width):
+    fraction = min(1, done / total)
+    percent = f"{min(99.9, fraction*100) if done < total else 100:5.1f}%"
+    details = ""
+    if width >= 62:
+        details += "  " + amount(done) + " / " + amount(total)
+    if speed and width >= 79:
+        details += "  " + amount(speed) + "/s"
+        if done < total and width >= 91:
+            minutes, seconds = divmod(int((total - done) / speed), 60)
+            details += f"  ETA {minutes:02}:{seconds:02}"
+    label = f"  {label:<10}  "
+    length = min(34, width - len(label) - len(details) - len(percent) - 4)
+    if length < 4:
+        return (label + percent)[: max(0, width - 1)]
+    filled = int(length * fraction)
+    ink = "1;32" if done == total else "1;36"
+    bar = colour(ink, "━" * filled) + colour("2", "─" * (length - filled))
+    return label + bar + "  " + colour(ink, percent) + details
+
+
+class Progress:
+    """One transient SSH line, with speed based only on this attempt."""
+
+    def __init__(self, label, total, offset=0):
+        self.label, self.total, self.done = label, total, offset
+        self.offset = offset
+        self.start = time.monotonic()
+        self.last = None
+        self.enabled = interactive()
+
+    def update(self, done, *, final=False):
+        if not self.enabled or (not final and done >= self.total):
+            return
+        now = time.monotonic()
+        if done < self.done:
+            self.start, self.offset = now, done
+        self.done = done
+        if self.last is not None and now - self.last < 0.2:
+            return
+        self.last = now
+        speed = (done - self.offset) / (now - self.start) if now - self.start > 0.5 else 0
+        line = meter(self.label, done, self.total, speed, shutil.get_terminal_size().columns)
+        print("\r\033[K" + line, end="", flush=True)
+
+    def finish(self, success):
+        if self.enabled and success:
+            self.last = None
+            self.update(self.total, final=True)
+        if self.last is not None:
+            print(flush=True)
+
+
+def download(args, path, size, timeout=None):
+    """Keep curl's resume, retry and timeout handling. Sample the output file."""
+
+    def received():
+        try:
+            return path.stat().st_size
+        except FileNotFoundError:
+            return 0
+
+    progress = Progress("Download", size, received())
+    stop = threading.Event()
+
+    def refresh():
+        while not stop.wait(0.25):
+            progress.update(received())
+
+    worker = threading.Thread(target=refresh)
+    if progress.enabled:
+        progress.update(progress.done)
+        worker.start()
+    success = False
+    try:
+        run(*args, live=True, timeout=timeout)
+        success = received() == size
+    finally:
+        stop.set()
+        if worker.ident is not None:
+            worker.join()
+        progress.finish(success)
+
+
+def recovery_output(lines, folder):
+    """Replace the pinned helper's fixed-width rows, retaining diagnostics."""
+    progress = None
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        match = re.match(r"([\d.]+)/([\d.]+) MB .*% downloaded", line)
+        if match and float(match[2]) > 0:
+            if progress is None:
+                progress = Progress("Recovery", int(float(match[2]) * (1 << 20)))
+            progress.update(int(float(match[1]) * (1 << 20)))
+            continue
+        chunk = re.fullmatch(r"Chunk \d+ \((\d+) bytes\)", line)
+        if chunk:
+            if progress is None:
+                progress = Progress("Verify", (folder / "BaseSystem.dmg").stat().st_size)
+            progress.update(progress.done + int(chunk[1]))
+            continue
+        if progress:
+            complete = line in ("Download complete!", "Image verification complete!")
+            progress.finish(complete)
+            progress = None
+            if complete:
+                continue
+        if line.startswith("Saving ") and " to " in line:
+            line = "  ◆  " + Path(line.split(" to ")[-1].removesuffix("...")).name
+        print(line, flush=True)
+    if progress:
+        progress.finish(False)
+
+
+@contextmanager
+def recovery_pipe(folder):
+    # Keep subprocess.run's timeout and interrupt handling in the main thread.
+    read, write = os.pipe()
+    with os.fdopen(read, errors="replace") as lines:
+        reader = threading.Thread(target=recovery_output, args=(lines, folder))
+        reader.start()
+        try:
+            yield write
+        finally:
+            os.close(write)
+            reader.join()
+
+
 def import_progress(args):
     # Only qm create streams long sequences of newline-delimited transfers.
     # Preserve diagnostics and leave stderr attached to the console.
@@ -83,9 +221,11 @@ def run(*args, live=False, cwd=None, timeout=180):
     )
     if args[:2] == ("qm", "create") and live and timeout is None and interactive():
         return import_progress(args)
-    result = subprocess.run(
-        args, cwd=cwd, text=True, timeout=timeout, stdout=None if live else subprocess.PIPE
-    )
+    output = nullcontext(None if live else subprocess.PIPE)
+    if live and HELPER in args and interactive():
+        output = recovery_pipe(cwd)
+    with output as stdout:
+        result = subprocess.run(args, cwd=cwd, text=True, timeout=timeout, stdout=stdout)
     if result.returncode:
         raise RuntimeError(f"{args[0]} {args[1]} failed (exit {result.returncode})")
     return (result.stdout or "").strip()
@@ -470,23 +610,27 @@ def resource(key, work):
         shutil.copyfile(local, dest)
         require(matches(dest, digest), f"Local SHA-256 mismatch: {key}")
         return dest
-    run(
-        "curl",
-        "-q",
-        "-fL",
-        "--proto",
-        "=https",
-        "--retry",
-        "3",
-        "--connect-timeout",
-        "20",
-        "--max-time",
-        "600",
-        "-#",
-        BASE + key,
-        "-o",
+    print(f"  ↓  {Path(key).name}…", flush=True)
+    download(
+        (
+            "curl",
+            "-q",
+            "-fL",
+            "--proto",
+            "=https",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "600",
+            "-sS",
+            BASE + key,
+            "-o",
+            dest,
+        ),
         dest,
-        live=True,
+        100663296 if key == EFI else 20210,
         timeout=2500,
     )
     require(matches(dest, digest), f"SHA-256 mismatch: {key}")
@@ -665,11 +809,11 @@ def select_package(data, work):
         pkg = catalogue_package(major, work)
     pkg["URL"] = apple_url(pkg["URL"])
     size = pkg["Size"]
-    for name, item in pkg.get("support", {}).items():
+    for filename, item in pkg.get("support", {}).items():
         item["URL"] = apple_url(item["URL"])
         require(
-            0 < item["Size"] < (3 * GIB if name.endswith(".dmg") else 16 << 20),
-            "Unexpected " + name + " size.",
+            0 < item["Size"] < (3 * GIB if filename.endswith(".dmg") else 16 << 20),
+            "Unexpected " + filename + " size.",
         )
         size += item["Size"]
     require(GIB < pkg["Size"] <= size <= 30 * GIB, "Unexpected installer size.")
@@ -734,14 +878,97 @@ def verified_blocks(stream, manifest):
     require(not stream.read(1), "Extra data after final Apple chunk.")
 
 
-def verify_chunks(stream, manifest, *, sha1=False):
-    """Check the Apple chunks and compute both file hashes in one read."""
+class Member(NamedTuple):
+    start: int
+    end: int
+    name: str
+    algorithm: str
+    digest: bytes
+
+
+def catalogue_members(stream, size, expected, asset):
+    """Recognize an Apple XAR TOC digest before treating it as a file digest."""
+    stream.seek(0)
+    magic, header, version, packed, raw, kind = struct.unpack(">4sHHQQI", stream.read(28))
+    if magic != b"xar!" or header != 28 or version != 1 or kind not in (1, 3):
+        return None
+    if not (0 < packed <= 16 << 20 and 0 < raw <= 16 << 20):
+        return None
+    compressed = stream.read(packed)
+    algorithm = {1: "sha1", 3: "sha256"}[kind]
+    actual = hashlib.new(algorithm, compressed).digest()
+    if actual != expected:
+        return None
+    decoder = zlib.decompressobj()
+    xml = decoder.decompress(compressed, raw + 1)
+    require(decoder.eof and not decoder.unused_data and len(xml) == raw, "Invalid XAR table.")
+    toc = ET.fromstring(xml).find("toc")
+    require(
+        toc is not None
+        and toc.findtext("checksum/offset") == "0"
+        and toc.findtext("checksum/size") == str(len(actual))
+        and toc.find("checksum").get("style") == algorithm
+        and stream.read(len(actual)) == actual,
+        "XAR table checksum mismatch.",
+    )
+    heap = header + packed
+    members = []
+    for node in toc.iter("file"):
+        data = node.find("data")
+        if data is None:
+            require(node.findtext("type") == "directory", "Missing XAR member data.")
+            continue
+        checksum = data.find("archived-checksum")
+        require(
+            checksum is not None and checksum.get("style") in ("sha1", "sha256"),
+            "Missing or unsupported XAR member checksum.",
+        )
+        start = heap + int(data.findtext("offset"))
+        end = start + int(data.findtext("length"))
+        digest = package_digest(checksum.text)
+        require(
+            digest and len(digest) == hashlib.new(checksum.get("style")).digest_size,
+            "Invalid XAR member digest.",
+        )
+        members.append(Member(start, end, node.findtext("name"), checksum.get("style"), digest))
+    primary = "InstallESD.dmg" if asset == ESD else "Payload"
+    require(sum(m.name == primary for m in members) == 1, "Missing or ambiguous XAR payload.")
+    cursor = heap + len(actual)
+    for member in sorted(members):
+        require(cursor <= member.start < member.end <= size, "Invalid XAR member range.")
+        if asset == ESD and member.name == primary:
+            require(member.end - member.start > size // 2, "Unexpected InstallESD size.")
+        cursor = member.end
+    print(f"     Apple catalogue matches the XAR table • {len(members)} files", flush=True)
+    return actual, sorted(members, reverse=True)
+
+
+def verify_chunks(stream, manifest, *, sha1=False, members=None, progress=None):
+    """Hash file, Apple chunks and authenticated XAR ranges in one pass."""
     full = hashlib.sha256()
     legacy = hashlib.sha1() if sha1 else None
+    offset = 0
+    current = None
     for part in verified_blocks(stream, manifest):
         full.update(part)
         if legacy is not None:
             legacy.update(part)
+        limit = offset + len(part)
+        while members and members[-1].start < limit:
+            member = members[-1]
+            if current is None:
+                current = hashlib.new(member.algorithm)
+            current.update(memoryview(part)[max(0, member.start - offset) : member.end - offset])
+            if member.end > limit:
+                break
+            if current.digest() != member.digest:
+                raise InvalidPackage(f"XAR checksum mismatch for {member.name}.")
+            members.pop()
+            current = None
+        offset = limit
+        if progress:
+            progress.update(offset)
+    require(not members, "Truncated XAR payload.")
     return full.hexdigest(), (legacy or full).digest()
 
 
@@ -750,12 +977,30 @@ def verify_installer(path, size, manifest, expected, asset="InstallAssistant.pkg
     with path.open("rb") as f:
         if asset == "InstallAssistant.pkg" and f.read(4) != b"xar!":
             raise InvalidPackage("Expected an Apple XAR package.")
+        table = None
         if asset in ("InstallAssistant.pkg", ESD):
             f.seek(-512, 2)
             if f.read(4) != b"koly":
                 raise InvalidPackage("Missing pkgdmg trailer.")
+            if expected and (asset == ESD or manifest is not None):
+                table = catalogue_members(f, size, expected, asset)
         f.seek(0)
-        return verify_chunks(f, manifest, sha1=expected is not None and len(expected) == 20)
+        progress = Progress("Verify", size)
+        success = False
+        try:
+            digest, actual = verify_chunks(
+                f,
+                manifest,
+                sha1=not table and expected is not None and len(expected) == 20,
+                members=table[1] if table else None,
+                progress=progress,
+            )
+            if table:
+                actual = table[0]
+            success = expected is None or actual == expected
+            return digest, actual
+        finally:
+            progress.finish(success)
 
 
 def file_hash(path):
@@ -893,9 +1138,9 @@ def installer(pkg, work):
         require(disputed.stat().st_size == size, f"Unexpected size for {disputed}.")
     free = shutil.disk_usage(CACHE).free
     require(free >= size + 10 * GIB, f"Need {size/GIB+10:.1f} GiB free to stage the installer.")
-    print(f"Checking cache for {asset}…", flush=True)
+    print(colour("1;36", f"  ◆  {asset}") + "  " + amount(size), flush=True)
     if cached.is_file() and cached.stat().st_size == size and stamp.is_file():
-        print(f"Verifying cached Apple {asset}…", flush=True)
+        print("     Checking cached copy…", flush=True)
         try:
             digest, actual = verify_installer(cached, size, manifest, expected, asset)
         except InvalidPackage:
@@ -920,27 +1165,31 @@ def installer(pkg, work):
         f"Need {needed/GIB:.1f} GiB free for full installer staging.",
     )
     if existing != size:
-        print(f"Downloading Apple {asset}…", flush=True)
-        run(
-            *CURL,
-            "-#",
-            "--speed-limit",
-            "1024",
-            "--speed-time",
-            "120",
-            "--max-filesize",
-            str(size),
-            "-C",
-            "-",
-            "-o",
+        if not interactive():
+            print("     Downloading…", flush=True)
+        download(
+            (
+                *CURL,
+                "-sS",
+                "--speed-limit",
+                "1024",
+                "--speed-time",
+                "120",
+                "--max-filesize",
+                str(size),
+                "-C",
+                "-",
+                "-o",
+                partial,
+                url,
+            ),
             partial,
-            url,
-            live=True,
-            timeout=None,
+            size,
         )
     if path == disputed:
         print("Rechecking retained installer without downloading the package again.", flush=True)
-    print(f"Verifying Apple {asset}…", flush=True)
+    if not interactive():
+        print("     Verifying…", flush=True)
     try:
         digest, actual = verify_installer(path, size, manifest, expected, asset)
         if expected is not None and actual != expected:
@@ -1218,23 +1467,21 @@ def add_installer(data, work, image, package, archive):
     run("mcopy", "-i", image, *files, script, "::/", timeout=900)
     # Stream bounded pieces straight into FAT32. No intermediate segment file.
     parts = (size + PART_SIZE - 1) // PART_SIZE
-    with package.open("rb", buffering=0) as src:
-        for index in range(parts):
-            if interactive():
-                print(
-                    f"\r\033[K  {colour('36','◆')}  Staging installer   {index+1} / {parts}",
-                    end="",
-                    flush=True,
-                )
-            else:
-                print(f"Staging installer • part {index+1} of {parts}", flush=True)
-            stream_part(src, min(PART_SIZE, size - src.tell()), image, index)
-    if interactive():
-        print()
+    progress = Progress("Stage", size)
+    success = False
+    try:
+        with package.open("rb", buffering=0) as src:
+            for index in range(parts):
+                if not progress.enabled:
+                    print(f"Staging installer • part {index+1} of {parts}", flush=True)
+                stream_part(src, min(PART_SIZE, size - src.tell()), image, index, progress)
+        success = True
+    finally:
+        progress.finish(success)
     elapsed("Installer staging", started)
 
 
-def stream_part(src, length, image, index):
+def stream_part(src, length, image, index, progress=None):
     """Pipe exactly one part to mtools, including on filesystems without sendfile."""
     cmd = ["mcopy", "-i", image, "-", f"::/IA{index:02}"]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, bufsize=0) as proc:
@@ -1263,6 +1510,8 @@ def stream_part(src, length, image, index):
                     raise
                 require(sent > 0, "Installer ended before the expected part size.")
                 remaining -= sent
+                if progress:
+                    progress.update(index * PART_SIZE + length - remaining)
             proc.stdin.close()
             require(proc.wait(timeout=900) == 0, f"mcopy failed staging installer part {index+1}.")
         finally:

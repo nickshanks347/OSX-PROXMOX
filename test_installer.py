@@ -60,14 +60,64 @@ class InstallerTests(unittest.TestCase):
                 answers = ([] if i <= 3 else [""]) + ["AGREE", "CREATE"]
                 with patch("builtins.input", side_effect=answers), patch.object(
                     g, "stores", return_value={"tank": 200}
-                ):
+                ), patch("sys.stdout", new_callable=io.StringIO) as output:
                     pkg = g.select_package(data, self.work)
+                self.assertIn(g.RELEASES[i - 1][0] + "   /   Local installation", output.getvalue())
                 self.assertIn("/" + version + "/", pkg["URL"])
                 self.assertEqual(data["start"], "y")
                 self.assertEqual("support" in pkg, i <= 3)
             products["10.14"]["Packages"].pop(0)
             with self.assertRaisesRegex(RuntimeError, "No complete"):
                 g.catalogue_package("10.14", self.work)
+
+    def test_high_sierra_retained_xar(self):
+        # High Sierra's heap starts with SHA-1, RSA, CMS and 32 bytes of padding.
+        heap = bytearray(9524)
+        files = []
+        positions = []
+        for name, body in (
+            ("InstallESD.dmg", b"D" * (4 << 20)),
+            ("PackageInfo", b"I" * 372),
+            ("Scripts", b"S" * 442),
+        ):
+            positions.append(len(heap))
+            files.append(f"""<file><name>{name}</name><data>
+            <offset>{len(heap)}</offset><length>{len(body)}</length>
+            <archived-checksum style="sha1">{hashlib.sha1(body).hexdigest()}</archived-checksum>
+            </data></file>""")
+            heap.extend(body)
+        xml = (
+            '<xar><toc><checksum style="sha1"><offset>0</offset><size>20</size></checksum>'
+            + "".join(reversed(files))
+            + "</toc></xar>"
+        ).encode()
+        packed = zlib.compress(xml)
+        heap[:20] = hashlib.sha1(packed).digest()
+        header = struct.pack(">4sHHQQI", b"xar!", 28, 1, len(packed), len(xml), 1) + packed
+        body = header + heap + b"koly" + bytes(508)
+        url = "https://swcdn.apple.com/041-90855/InstallESDDmg.pkg"
+        pkg = dict(URL=url, Size=len(body), Digest=hashlib.sha1(packed).hexdigest())
+        retained = self.work / (hashlib.sha256(url.encode()).hexdigest() + ".unverified")
+        with patch.object(g, "run") as curl, patch.object(g.shutil, "disk_usage") as disk:
+            disk.return_value.free = 100 * g.GIB
+            for pos in [0, *positions]:
+                damaged = bytearray(body)
+                damaged[len(header) + pos] ^= 1
+                retained.write_bytes(damaged)
+                with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                    g.installer(pkg, self.work)
+                self.assertTrue(retained.exists())
+            retained.write_bytes(body)
+            with self.assertRaisesRegex(RuntimeError, "digest mismatch"):
+                g.installer(dict(pkg, Digest="ff" * 20), self.work)
+            cached = g.installer(pkg, self.work)
+            self.assertFalse(retained.exists())
+            self.assertEqual(cached.read_bytes(), body)
+            self.assertEqual(g.installer(pkg, self.work), cached)
+            self.assertEqual(
+                cached.with_suffix(".sha256").read_text(), hashlib.sha256(body).hexdigest()
+            )
+            curl.assert_not_called()
 
     def test_legacy_media(self):
         # Feed the actual cache verifier small files as if curl had finished.

@@ -12,6 +12,43 @@ import guest as g
 
 
 class WizardTests(unittest.TestCase):
+    def test_resizing(self):
+        with patch.dict(os.environ, {"NO_COLOR": "1"}):
+            for width in range(15, 151):
+                line = g.meter("Download", 2 * g.GIB, 4707399520, 32 << 20, width)
+                self.assertLess(len(line), width)
+                self.assertNotIn("\033", line)
+                if width >= 91:
+                    self.assertIn("ETA", line)
+                    self.assertIn("MiB/s", line)
+
+    def test_resume_speed_and_interrupt(self):
+        with patch.object(g, "interactive", return_value=True), patch.object(
+            g.time, "monotonic", side_effect=[5, 7]
+        ), patch("sys.stdout", new_callable=io.StringIO) as out, patch.object(
+            g.shutil, "get_terminal_size", return_value=os.terminal_size((110, 24))
+        ):
+            p = g.Progress("Download", 4 * g.GIB, g.GIB)
+            p.update(g.GIB + (32 << 20))
+            p.finish(False)
+            self.assertIn("16.0 MiB/s", out.getvalue())
+            self.assertNotIn("100.0%", out.getvalue())
+            self.assertTrue(out.getvalue().endswith("\n"))
+
+    def test_recovery_progress_and_diagnostics(self):
+        with patch.object(g, "interactive", return_value=True), patch(
+            "sys.stdout", new_callable=io.StringIO
+        ) as out:
+            with g.recovery_pipe(None) as fd:
+                os.write(
+                    fd,
+                    b"\r1.0/5.0 MB |===| 20.0% downloaded\r5.0/5.0 MB |=====| 100.0% downloaded\nDownload complete!\nERROR: unavailable\n",
+                )
+            self.assertIn("Recovery", out.getvalue())
+            self.assertIn("100.0%", out.getvalue())
+            self.assertIn("ERROR: unavailable", out.getvalue())
+            self.assertNotIn("===", out.getvalue())
+
     def test_terminal_session(self):
         # Exercise real canonical/cbreak transitions without any PVE access.
         master, slave = pty.openpty()
