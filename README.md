@@ -2,7 +2,7 @@
 
 Create one macOS guest from the interactive root shell of a Proxmox VE 8 or 9 node. The wizard builds dedicated OpenCore and Apple Recovery disks, allocates a blank installation disk and leaves the guest stopped by default.
 
-**Validation status.** A Ventura 13.7.8 installation reached Setup Assistant on PVE 9.3.1 with Intel, ZFS and the manual local workflow. Automatic disk preparation and console control still need hardware testing. Start on an isolated node if possible. Check the [Apple software licence](https://www.apple.com/legal/sla/) for your release, including Apple hardware and virtualization restrictions.
+**Validation status.** A Ventura 13.7.8 installation reached Setup Assistant on PVE 9.3.1 with Intel, ZFS and the manual local workflow. The same tester reached Setup Assistant after resuming a stopped automatic Ventura run. A fresh unattended run and the other releases still need hardware verification. Start on an isolated node if possible. Check the [Apple software licence](https://www.apple.com/legal/sla/) for your release, including Apple hardware and virtualization restrictions.
 
 ## Run
 
@@ -23,9 +23,11 @@ Alternatively run `./setup` inside a trusted checkout to reuse its pinned assets
 
 ### Choose your installation mode
 
-Enter accepts a default. Use **b** to go back or **q** to cancel. Choose a release, free cluster VMID, name, storage, cores, memory, disk size, controller, existing bridge and MAC. Check custom MACs for conflicts. On an i5-12400 with ZFS, try 4 cores, 8 GiB RAM and 96 GiB on **sata1**, leaving capacity for other guests.
+In an SSH terminal at least 56 columns by 20 rows, use **↑ ↓** and **Enter** to choose, or press a row number for menus with up to nine options. Type values at editable prompts. **Enter** accepts the default, **b** goes back and **q** cancels. Set `NO_COLOR=1` for a monochrome display or `TERM=dumb` for line prompts. Small terminals use line prompts automatically.
 
-At the configuration summary type one of these choices.
+Choose a release, free cluster VMID, name, storage, cores, memory, disk size, controller, existing bridge and MAC. Check custom MACs for conflicts. On an i5-12400 with ZFS, try 4 cores, 8 GiB RAM and 96 GiB on **sata1**, leaving capacity for other guests.
+
+Select an installation mode and review the guest. For DIY type **CREATE**. For a local installer type **NEXT** to check the download before committing. With line prompts, type the mode name at the configuration summary.
 
 | Choice | Installation workflow | Startup |
 | --- | --- | --- |
@@ -34,13 +36,20 @@ At the configuration summary type one of these choices.
 | **MANUAL** | Local installer with manual Disk Utility setup, previously called FULL | Uses your startup choice |
 | **DIY** or **CREATE** | Standard Internet Recovery | Uses your startup choice |
 
-Local installation targets Big Sur through Tahoe. FULL and ASSISTED require SATA. For all three local modes press Enter for the newest matching product in Apple's public catalogue by posting date, or provide the matching direct Apple CDN URL ending in `/InstallAssistant.pkg`. Check the URL, storage and expanded sata2 size. The standard Reinstall macOS button may download the package again.
+All nine listed releases offer the four modes. FULL and ASSISTED require **sata1**. The local modes are experimental. The wizard checks Apple's catalogue for the newest matching product by posting date.
+
+| Releases | How local installation works |
+| --- | --- |
+| High Sierra, Mojave, Catalina | The wizard needs all six files from one Apple product. It verifies and boots that product's BaseSystem, stages InstallESD and diagnostics, and adjusts a private copy of InstallInfo.plist. Recovery copies the matching installer app from its root onto Stage and assembles SharedSupport there. High Sierra uses additional startosinstall arguments. |
+| Big Sur, Monterey, Ventura, Sonoma, Sequoia, Tahoe | Press Enter for the catalogue or provide a matching direct Apple CDN URL ending in /InstallAssistant.pkg. The guest reconstructs the app and SharedSupport.dmg on Stage. |
+
+Check the release, storage and expanded sata2 size. If Apple withdraws an older product or a required file, try **DIY**. Recovery availability, certificate validity and the guest's clock can all affect older installs. A different Recovery image may have a different installer app. Automatic legacy preparation checks for the expected startosinstall before erasing. The standard Reinstall macOS button may download the package again.
 
 ### FULL and ASSISTED
 
 Only use these modes on a fresh guest. Read the Apple licence. Type **AGREE** only if you accept it and authorize formatting the new guest disk, then **CREATE**. FULL starts the VM even if you originally selected no. To inspect a stopped guest first, choose ASSISTED with startup disabled.
 
-- **FULL** — Leave the host command running and the console keyboard idle. The wizard waits up to 12 minutes for the four-option Recovery menu, then tries Command-Shift-T. It checks the VM UUID on each QEMU monitor connection and waits for a per-run visual response from a small guest script before sending its authorization code. Temporary screenshots stay in the private work directory and are removed after reading. The host reports the handoff and exits. Follow subsequent installation progress in the guest console.
+- **FULL** — Leave the host command running and the console keyboard idle. The wizard waits up to 12 minutes for the four-option Recovery menu in a light or dark window, then tries Command-Shift-T. It checks the VM UUID on each QEMU monitor connection and waits for a per-run visual response from a small guest script before sending its authorization code. Temporary screenshots stay in the private work directory and are removed after reading. The host reports the handoff and exits. Follow subsequent installation progress in the guest console.
 - **ASSISTED** — Start the guest if necessary. Select Recovery or macOS Base System in OpenCore. Open Utilities → Terminal in Recovery and run the command below. **Skip Disk Utility.** This also works after FULL stops sending input if preparation has not started. Wait for any pending guest prompt to time out first.
 
 ```bash
@@ -71,7 +80,9 @@ Choose **macOS** in the local installer. In all modes keep the media attached du
 
 **Checks.** Catalogue downloads use HTTPS and check supplied package digests and chunk hashes against Apple's HTTPS integrity data when present. The host does not independently authenticate the chunklist signature for InstallAssistant. Direct URLs normally skip catalogue matching and its checks. They depend on HTTPS, size and package structure, with a local SHA-256 for cache reuse. The helper checks hashes with shasum and the package signature with pkgutil when those tools are available in Recovery. Do not bypass signature failures.
 
-**Catalogue digest differences.** For [Ventura 13.7.8 (22H730)](https://github.com/littlebyteorg/appledb/blob/main/osFiles/macOS/22x%20-%2013.x/22H730.json) and [Sequoia 15.8.5 (24H350)](https://github.com/littlebyteorg/appledb/blob/main/osFiles/macOS/24x%20-%2015.x/24H350.json), the observed catalogue Digest differs from AppleDB's independently recorded file SHA-1. For those exact Apple URLs the wizard checks the size, known catalogue value when present, every SHA-256 chunk in the matching Apple HTTPS manifest and the independent file SHA-1. Ventura also has a pinned manifest hash. Unknown catalogue changes stop installation.
+**Catalogue digest differences.** For [Ventura 13.7.8 (22H730)](https://github.com/littlebyteorg/appledb/blob/main/osFiles/macOS/22x%20-%2013.x/22H730.json) and [Sequoia 15.8.5 (24H350)](https://github.com/littlebyteorg/appledb/blob/main/osFiles/macOS/24x%20-%2015.x/24H350.json), the observed catalogue Digest differs from AppleDB's independently recorded file SHA-1. For those exact Apple URLs the wizard checks the size, known catalogue value when present, every SHA-256 chunk in the matching Apple HTTPS manifest and the independent file SHA-1. Ventura also has a pinned manifest hash. Changes to the recorded catalogue values for these two products stop installation.
+
+For additional [AppleDB builds](https://github.com/littlebyteorg/appledb/tree/main/osFiles/macOS) listed in `INSTALLERS` with no recorded catalogue digest, the wizard uses the independent whole-file SHA-1 in place of the catalogue SHA-1. It requires an exact Apple URL, size and every SHA-256 chunk from the corresponding Apple HTTPS manifest. The records are bundled with the script. Other catalogue downloads use the supplied digests and integrity data when present. The legacy path additionally checks the signed BaseSystem chunklist before staging. These checks do not establish that a particular installer will boot.
 
 **Retrying a retained installer.** Leave the `.unverified` file in place. Choose the same release and package URL again. The wizard fetches fresh verification metadata and rechecks the retained file before promoting it to the cache. If the catalogue now offers a newer build, paste the original Apple package URL at the installer prompt. Never manually rename a disputed file into the verified cache.
 
@@ -127,11 +138,12 @@ Run from the checkout with Python 3.11+, ShellCheck and mtools. No root or Proxm
 ```bash
 shellcheck setup install.sh
 python3 -B -c 'import guest; print(guest.RECOVERY_SCRIPT)' | shellcheck -
+python3 -B -c 'import guest; print(guest.LEGACY_SCRIPT)' | shellcheck -
 python3 -B -c 'import guest; print(guest.PROVISION)' | shellcheck -
 python3 -B -c 'import guest; print(guest.GATE)' | shellcheck -
 python3 -B -m unittest -v
 ```
 
-Tests mock PVE commands, check conflict handling, input validation and failure paths, edit a copy of the real EFI disk, and read back a FAT32 image containing fixture data. Live Apple delivery, qm imports, ZFS allocation, boot, disk visibility and installation require independent hardware tests. For each reported result include PVE version, CPU, release, storage, controller and whether the installed guest rebooted successfully.
+Tests drive the keyboard wizard in a pseudo-terminal, simulate all nine catalogue selections and run both installer helpers against fixture files and stand-in executables. They mock PVE commands, check conflict handling, input validation and failure paths, edit a copy of the real EFI disk, and read back a FAT32 image containing fixture data. Live Apple delivery, qm imports, ZFS allocation, boot, disk visibility and installation require independent hardware tests. For each reported result include PVE version, CPU, release, storage, controller and whether the installed guest rebooted successfully.
 
-The Recovery shortcut and provisioning approach draw on [WSM](https://github.com/mxhm11cr/WSM/blob/869e370b91bfc2ffb1f3ead8d0b87a8e47b6b0c8/src/wsm-runtime/src/provisioner.cpp). Derived from [Gabriel Luchina's OSX-PROXMOX](https://github.com/luchina-gabriel/OSX-PROXMOX/tree/576ea00a631b416232f5e04cdf6274e227ad82d7) and the supplied macos-guest prototypes. Thanks to [Acidanthera](https://github.com/acidanthera/OpenCorePkg) for OpenCore and vit9696 for macrecovery. Existing notices and component licences remain applicable. Apple supplies the Recovery payload separately.
+The terminal UI takes inspiration from [SkeuseManager’s CLI](https://github.com/KiwiOnGit/SkeuseManager/tree/cli). The legacy installer layout follows [gibMacOS BuildmacOSInstallApp](https://github.com/corpnewt/gibMacOS/blob/master/BuildmacOSInstallApp.py). The Recovery shortcut and provisioning approach draw on [WSM](https://github.com/mxhm11cr/WSM/blob/869e370b91bfc2ffb1f3ead8d0b87a8e47b6b0c8/src/wsm-runtime/src/provisioner.cpp). Derived from [Gabriel Luchina's OSX-PROXMOX](https://github.com/luchina-gabriel/OSX-PROXMOX/tree/576ea00a631b416232f5e04cdf6274e227ad82d7) and the supplied macos-guest prototypes. Thanks to [Acidanthera](https://github.com/acidanthera/OpenCorePkg) for OpenCore and vit9696 for macrecovery. Existing notices and component licences remain applicable. Apple supplies the Recovery payload separately.

@@ -33,6 +33,132 @@ class InstallerTests(unittest.TestCase):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(g, "CACHE", self.work))
 
+    def test_all_catalogue_generations(self):
+        products = {}
+        for i, (_, version, *_) in enumerate(g.RELEASES, 1):
+            names = (*g.LEGACY_FILES, g.ESD) if i <= 3 else ("InstallAssistant.pkg",)
+            products[version] = dict(
+                PostDate=i,
+                Distributions={"en": version},
+                Packages=[
+                    dict(
+                        URL=f"https://swcdn.apple.com/{version}/{name}",
+                        Size=6 * g.GIB if name.endswith(".pkg") else 500,
+                    )
+                    for name in names
+                ],
+            )
+
+        def metadata(url, work):
+            if url == g.CATALOG:
+                return plistlib.dumps(dict(Products=products))
+            return f"<key>VERSION</key><string>{url}.6</string>".encode()
+
+        with patch.object(g, "metadata", metadata):
+            for i, (_, version, *_) in enumerate(g.RELEASES, 1):
+                data = dict(release=str(i), pool="tank", disk="96", mode="FULL", id="402")
+                answers = ([] if i <= 3 else [""]) + ["AGREE", "CREATE"]
+                with patch("builtins.input", side_effect=answers), patch.object(
+                    g, "stores", return_value={"tank": 200}
+                ):
+                    pkg = g.select_package(data, self.work)
+                self.assertIn("/" + version + "/", pkg["URL"])
+                self.assertEqual(data["start"], "y")
+                self.assertEqual("support" in pkg, i <= 3)
+            products["10.14"]["Packages"].pop(0)
+            with self.assertRaisesRegex(RuntimeError, "No complete"):
+                g.catalogue_package("10.14", self.work)
+
+    def test_legacy_media(self):
+        # Feed the actual cache verifier small files as if curl had finished.
+        original = plistlib.dumps({"Payload Image Info": {"URL": g.ESD, "chunklistURL": "old"}})
+        files = {}
+        for name in (*g.LEGACY_FILES, g.ESD):
+            url = "https://swcdn.apple.com/" + name
+            body = (
+                original
+                if name == "InstallInfo.plist"
+                else (b"koly" + bytes(508) if name == g.ESD else name.encode())
+            )
+            files[name] = dict(URL=url, Size=len(body), Digest=hashlib.sha256(body).digest())
+            (self.work / (hashlib.sha256(url.encode()).hexdigest() + ".part")).write_bytes(body)
+        pkg = dict(files[g.ESD], support=files)
+        with patch.object(g, "resource", return_value="helper"), patch.object(
+            g, "run"
+        ) as verify, patch("shutil.disk_usage") as free:
+            free.return_value.free = 100 * g.GIB
+            source = g.legacy_support(pkg, self.work)
+            verify.assert_called_once()
+            self.assertIn(g.HELPER, verify.call_args.args)
+            package = g.installer(pkg, self.work)
+        self.assertEqual((source / "InstallInfo.plist").read_bytes(), original)
+        image = self.work / "fat.raw"
+        with image.open("wb") as f:
+            f.truncate(128 << 20)
+        g.run("mformat", "-i", image, "-F", "::")
+        g.run("mmd", "-i", image, "::/com.apple.recovery.boot")
+        g.run("mcopy", "-i", image, *source.glob("BaseSystem.*"), "::/com.apple.recovery.boot/")
+        for i in range(1, 4):
+            with patch.object(g, "PART_SIZE", 256):
+                g.add_installer(dict(release=str(i)), self.work, image, package, None)
+            root = self.work / str(i)
+            media = root / "RECOVERY"
+            media.mkdir(parents=True)
+            g.run("mcopy", "-s", "-i", image, "::*", media)
+            (root / "Stage").mkdir()
+            app = root / ("Install macOS " + g.RELEASES[i - 1][0] + ".app")
+            tool = app / "Contents/Resources/startosinstall"
+            tool.parent.mkdir(parents=True)
+            tool.write_text('#!/bin/bash\necho "$@"\n')
+            tool.chmod(0o755)
+            script = (
+                (media / "install.sh")
+                .read_text()
+                .replace("/Volumes/", str(root) + "/")
+                .replace('cp -R "/$app"', 'cp -R "' + str(root) + '/$app"')
+                .replace("stat -f %z", "stat -c %s")
+            )
+            result = subprocess.run(
+                ["bash", "-c", script, "install.sh", "unattended"], text=True, capture_output=True
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--agreetolicense", result.stdout)
+            self.assertEqual("--applicationpath" in result.stdout, i == 1)
+            support = root / "Stage/LocalInstaller" / app.name / "Contents/SharedSupport"
+            self.assertEqual((support / "InstallESD.dmg").read_bytes(), package.read_bytes())
+            payload = plistlib.loads((support / "InstallInfo.plist").read_bytes())[
+                "Payload Image Info"
+            ]
+            self.assertEqual(payload, {"URL": "InstallESD.dmg", "id": "com.apple.dmg.InstallESD"})
+            g.run(
+                "mdel",
+                "-i",
+                image,
+                "::/IA00",
+                "::/IA01",
+                "::/install.sh",
+                "::/AppleDiagnostics.*",
+                "::/InstallInfo.plist",
+            )
+
+    def test_independent_file_pins_require_apple_chunks(self):
+        for url, record in g.INSTALLERS.items():
+            if record.catalogue is not None:
+                continue
+            pkg = dict(URL=url, Size=record.size, Digest="00" * 20)
+            with patch.object(g, "metadata", return_value=b"invalid") as fetch:
+                with self.assertRaises(RuntimeError):
+                    g.verification_plan(pkg, self.work)
+                fetch.assert_called_once_with(url + ".integrityDataV1", self.work)
+            with patch.object(g, "metadata", return_value=b"manifest"), patch.object(
+                g, "chunk_records", return_value=[(record.size, b"")]
+            ):
+                expected, _ = g.verification_plan(pkg, self.work)
+                self.assertEqual(len(expected), 20)
+                self.assertEqual(expected.hex(), record.file_sha1)
+            with self.assertRaisesRegex(RuntimeError, "catalogue changed"):
+                g.verification_plan(dict(pkg, Digest="00" * 32), self.work)
+
     def test_apple_only(self):
         self.assertEqual(g.apple_url("http://swcdn.apple.com/a"), "https://swcdn.apple.com/a")
         for url in [

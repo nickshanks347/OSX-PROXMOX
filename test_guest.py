@@ -251,4 +251,4 @@ class GuestTests(unittest.TestCase):
         data = self.wizard(["6"] + [""] * 10 + ["FULL"])
         self.assertTrue(data["full"])
         self.assertEqual(data["release"], "6")
-        self.assertIsNone(self.wizard(["2"] + [""] * 10 + ["FULL"]))
+        self.assertEqual(self.wizard(["2"] + [""] * 10 + ["FULL"])["mode"], "FULL")

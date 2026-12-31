@@ -49,6 +49,15 @@ diskutil() {
 }
 plutil() {
     read -r name
+    if [[ $scenario == oldplist* ]]; then
+        [[ $1 == -p ]] || return 1
+        echo '"TotalSize" => 68719476736'
+        echo '"WholeDisk" => 1'
+        echo '"ParentWholeDisk" => "disk6"'
+        echo '"Writable" => 1'
+        if [[ $scenario == oldplist ]]; then echo '"WritableMedia" => 1'; fi
+        return 0
+    fi
     case "$2" in
     TotalSize) if [[ $scenario == size ]]; then echo 99; else echo 68719476736; fi ;;
     WholeDisk|WritableMedia)
@@ -77,6 +86,12 @@ dd() {
             env=dict(os.environ, scenario=scenario, marker=self.claim),
         )
         return result
+
+    def test_pre_monterey_plutil(self):
+        self.assertNotEqual(self.execute("oldplist_missing").returncode, 0)
+        self.assertFalse((self.media / "log").exists())
+        result = self.execute("oldplist")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_numeric_disk_flags(self):
         result = self.execute("numeric")
@@ -228,6 +243,7 @@ dd() {
                     offset = (j * 800 + start) * 3
                     blank[offset : offset + width * 3] = bytes((10, 170, 230)) * width
         self.assertTrue(g.recovery_menu((800, 600, blank)))
+        self.assertTrue(g.recovery_menu((800, 600, bytes(255 - p for p in blank))))
 
     def test_disk_check_confirmation(self):
         config = (

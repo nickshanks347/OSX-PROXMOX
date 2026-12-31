@@ -21,6 +21,8 @@ import select
 import shutil
 import subprocess
 import sys
+import termios
+import tty
 import tempfile
 import time
 import uuid
@@ -54,10 +56,33 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def import_progress(args):
+    # Only qm create streams long sequences of newline-delimited transfers.
+    # Preserve diagnostics and leave stderr attached to the console.
+    with subprocess.Popen(args, stdout=subprocess.PIPE, text=True, errors="replace") as process:
+        active = False
+        for line in process.stdout:
+            match = re.match(r"transferred (.+) \((\d+(?:\.\d+)?)%\)\s*$", line)
+            if match:
+                n = min(20, int(float(match[2]) / 5))
+                bar = colour("36", "━" * n) + colour("2", "─" * (20 - n))
+                print(f"\r\033[K  {bar}  {float(match[2]):5.1f}%  {match[1]}", end="", flush=True)
+                active = True
+            else:
+                print(("\n" if active else "") + line, end="", flush=True)
+                active = False
+        if active:
+            print()
+        require(process.wait() == 0, f"qm create failed (exit {process.returncode})")
+    return ""
+
+
 def run(*args, live=False, cwd=None, timeout=180):
     logging.getLogger(__name__).info(
         "%s", " ".join(map(str, args)) if "-c" not in args else "macrecovery " + " ".join(args[5:])
     )
+    if args[:2] == ("qm", "create") and live and timeout is None and interactive():
+        return import_progress(args)
     result = subprocess.run(
         args, cwd=cwd, text=True, timeout=timeout, stdout=None if live else subprocess.PIPE
     )
@@ -115,17 +140,128 @@ def bridges_on_host():
     return sorted(p.parent.name for p in Path("/sys/class/net").glob("*/bridge"))
 
 
+def interactive():
+    return (
+        sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and os.getenv("TERM", "dumb") != "dumb"
+        and shutil.get_terminal_size().columns >= 56
+        and shutil.get_terminal_size().lines >= 20
+    )
+
+
+def colour(code, text):
+    return text if "NO_COLOR" in os.environ or not interactive() else f"\033[{code}m{text}\033[0m"
+
+
+def keypress(fd):
+    key = os.read(fd, 1)
+    if key in (b"", b"\x04"):
+        raise EOFError
+    if key == b"\033":
+        for _ in range(8):
+            if not select.select([fd], [], [], 0.08)[0]:
+                break
+            key += os.read(fd, 1)
+            if len(key) >= 3 and key[-1] >= 64:
+                break
+        return {b"\033[A": "up", b"\033[B": "down", b"\033[D": "b", b"\033": "b"}.get(key, "")
+    return key.decode("ascii", "ignore")
+
+
+def panel(vendor, title, rows, current, note, footer):
+    width = min(shutil.get_terminal_size().columns - 5, 74)
+
+    def line(value, code="0"):
+        clean = "".join(c if c.isprintable() else "?" for c in value)
+        return "  " + colour(code, clean[:width])
+
+    lines = [
+        line("◆  OSX-PROXMOX" + f"Proxmox VE  /  {vendor}".rjust(width - 14), "1;36"),
+        line("─" * width, "36"),
+        line(title, "1"),
+        "",
+    ]
+    for i, (label, description) in enumerate(rows):
+        active = current == i
+        value = (" ❯ " if active else "   ") + f"{label:<19}  {description}"
+        lines.append(line(value.ljust(width), "1;7;36" if active else "0"))
+    lines += ["", line(note, "33"), line(footer, "36")]
+    print("\033[H" + "\033[K\n".join(lines) + "\033[J", end="", flush=True)
+
+
+def choose(vendor, title, options, default, note):
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    current = next((i for i, item in enumerate(options) if item[0] == default), 0)
+    try:
+        tty.setcbreak(fd)
+        print("\033[?25l", end="")
+        while True:
+            height = max(1, shutil.get_terminal_size().lines - 8)
+            first = max(0, current - height + 1)
+            rows = [(f"{i+1:2}  {label}", hint) for i, (_, label, hint) in enumerate(options)]
+            panel(
+                vendor,
+                title,
+                rows[first : first + height],
+                current - first,
+                note,
+                "↑ ↓  Move    Enter  Select    b  Back    q  Quit",
+            )
+            key = keypress(fd)
+            if key in ("q", "b"):
+                return key
+            if key in ("\n", "\r"):
+                return options[current][0]
+            if key in ("up", "down"):
+                current = (current + (1 if key == "down" else -1)) % len(options)
+            if len(options) <= 9 and key.isdigit() and 1 <= int(key) <= len(options):
+                return options[int(key) - 1][0]
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        print("\033[?25h", end="", flush=True)
+
+
 def wizard(vendor):
+    styled = interactive()
+    if styled:
+        print("\033[?1049h\033[2J", end="", flush=True)
+    try:
+        data = configure(vendor, styled)
+    finally:
+        if styled:
+            print("\033[?1049l", end="", flush=True)
+    if styled and data:
+        print(
+            f"\n  {data.get('mode','DIY')}  •  {data['name']}  •  VM {data['id']}  •  {data['pool']}  •  {data['disk']} GiB"
+        )
+    return data
+
+
+def configure(vendor, styled):
     pools = stores()
     bridges = bridges_on_host()
     require(pools and bridges, "Need active VM image storage and a Linux bridge.")
     require(max(pools.values()) >= 68, "Need at least 68 GiB available on one storage.")
     nextid = run("pvesh", "get", "/cluster/nextid")
     mac = "02:" + secrets.token_bytes(5).hex(":").upper()
-    print("\n  Enter accepts defaults   •   b back   •   q quit")
-    for i, (name, version, *_) in enumerate(RELEASES, 1):
-        print(f"  {i}   {name:<13} {version}")
-    print("  Free GiB:", "   ".join(f"{k} ({v})" for k, v in pools.items()))
+    menus = {
+        "release": [(str(i), n, "macOS " + v) for i, (n, v, *_) in enumerate(RELEASES, 1)],
+        "pool": [(p, p, f"{v} GiB free") for p, v in pools.items()],
+        "cores": [(n, n + " cores", "Default" if n == "4" else "") for n in ("2", "4", "8")],
+        "bridge": [(p, p, "Linux bridge") for p in bridges],
+        "start": [
+            ("n", "Leave stopped", "FULL always starts the VM"),
+            ("y", "Start guest", "After creation"),
+        ],
+    }
+    notice = ""
+    if not styled:
+        print("\n  Enter accepts defaults   •   b back   •   q quit")
+        for i, (name, version, *_) in enumerate(RELEASES, 1):
+            print(f"  {i}   {name:<13} {version}")
+        print("  Free GiB:", "   ".join(f"{k} ({v})" for k, v in pools.items()))
     data = {}
     step = 0
     while True:
@@ -167,27 +303,74 @@ def wizard(vendor):
             ("start", "Start after creation (y/n)", "n", ("y", "n").__contains__),
         ]
         if step == len(fields):
-            print(
-                f"\n  {name} / {vendor} / VM {data['id']} / {data['name']}\n"
-                f"  {data['cores']} cores / {data['ram']} GiB RAM / {data['bridge']} / {data['mac']}\n"
-                f"  {pool}: sata0 OpenCore + sata2 Recovery + EFI vars + {data['target']} {data['disk']} GiB\n"
-                f"  Start: {data['start']} / GitHub + Apple downloads / cache {CACHE}\n"
-                "  Temporary mtools if missing. Check memory headroom and MAC uniqueness."
-            )
-            if release >= 4:
+            modes = [
+                ("FULL", "FULL", "Automate guest setup • SATA"),
+                ("ASSISTED", "ASSISTED", "One command in Recovery"),
+                ("MANUAL", "MANUAL", "Local installer • Disk Utility"),
+                ("DIY", "DIY", "Internet Recovery"),
+            ]
+            if styled:
+                if data["target"] != "sata1":
+                    modes = modes[2:]
+                    notice = "VirtIO supports manual setup only. Use SATA for FULL."
+                answer = choose(
+                    vendor,
+                    "Installation  /  " + name,
+                    modes,
+                    "DIY",
+                    notice or "FULL starts the VM and prepares its new disk.",
+                )
+                if answer == "q":
+                    return None
+                if answer != "b":
+                    rows = [
+                        ("Release", name + "  /  " + answer),
+                        ("Guest", data["id"] + "  " + data["name"]),
+                        ("Compute", data["cores"] + " cores   " + data["ram"] + " GiB RAM"),
+                        ("Storage", pool),
+                        ("Target", data["target"] + "   " + data["disk"] + " GiB"),
+                        ("Boot media", "sata0 OpenCore   sata2 Recovery"),
+                        ("Network", data["bridge"] + "   " + data["mac"]),
+                        ("Start VM", "Yes" if answer == "FULL" or data["start"] == "y" else "No"),
+                    ]
+                    panel(
+                        vendor,
+                        "Review your guest",
+                        rows,
+                        None,
+                        "Check free memory and MAC uniqueness.",
+                        "Apple + GitHub   /var/cache/osx-proxmox",
+                    )
+                    print("\n  Temporary mtools if needed.")
+                    token = "CREATE" if answer == "DIY" else "NEXT"
+                    reply = input(f"  {token} to continue, b back, Enter cancels › ").strip()
+                    if reply == "b":
+                        continue
+                    if reply != token:
+                        return None
+            else:
+                print(
+                    f"\n  {name} / {vendor} / VM {data['id']} / {data['name']}\n"
+                    f"  {data['cores']} cores / {data['ram']} GiB RAM / {data['bridge']} / {data['mac']}\n"
+                    f"  {pool}: sata0 OpenCore + sata2 Recovery + EFI vars + {data['target']} {data['disk']} GiB\n"
+                    f"  Start: {data['start']} / GitHub + Apple downloads / cache {CACHE}\n"
+                    "  Temporary mtools if missing. Check memory headroom and MAC uniqueness."
+                )
                 print(
                     "  FULL      Start VM + automate Recovery (experimental, SATA)\n"
                     "  ASSISTED  Run one command in Recovery (SATA)\n"
                     "  MANUAL    Local installer with manual Disk Utility setup"
                 )
-            answer = (
-                input("  DIY or CREATE → Internet Recovery, b to edit, Enter to cancel › ")
-                .strip()
-                .upper()
-            )
-            if answer in ("FULL", "ASSISTED", "MANUAL") and release >= 4:
+                answer = (
+                    input("  DIY or CREATE → Internet Recovery, b to edit, Enter to cancel › ")
+                    .strip()
+                    .upper()
+                )
+            notice = ""
+            if answer in ("FULL", "ASSISTED", "MANUAL"):
                 if answer != "MANUAL" and data["target"] != "sata1":
-                    print("  Select sata1 for automatic preparation, or use MANUAL.")
+                    notice = "Select sata1 for automation or use MANUAL."
+                    print(notice)
                     continue
                 data.update(full=True, mode=answer)
                 return data
@@ -199,20 +382,58 @@ def wizard(vendor):
             continue
         key, label, default, valid = fields[step]
         default = data.get(key, default)
-        value = input(f"  {step+1:02}  {label} [{default}] › ").strip() or default
+        menus["target"] = [("sata1", "SATA", "Recommended • all modes")]
+        if release >= 3:
+            menus["target"].append(("virtio0", "VirtIO", "Experimental • DIY or MANUAL"))
+        title = f"{step+1:02} / {len(fields)}    " + {
+            "target": "Disk controller",
+            "bridge": "Network bridge",
+        }.get(key, label)
+        if styled and key in menus:
+            value = choose(
+                vendor,
+                title,
+                menus[key],
+                default,
+                notice
+                or (
+                    "Press a number to select a row."
+                    if len(menus[key]) <= 9
+                    else "Use the arrows to scroll."
+                ),
+            )
+        elif styled:
+            rows = [
+                (k.title(), RELEASES[int(v) - 1][0] if k == "release" else v)
+                for k, v in list(data.items())[:step]
+            ]
+            panel(
+                vendor,
+                title,
+                rows,
+                None,
+                notice or "Type a value or accept the default.",
+                "Enter  Accept    b  Back    q  Quit",
+            )
+            value = input(f"\n  {label} [{default}] › ").strip() or default
+        else:
+            value = input(f"  {step+1:02}  {label} [{default}] › ").strip() or default
+        notice = ""
         if value == "q":
             return None
         if value == "b":
             step = max(0, step - 1)
             continue
         if not valid(value) or (key == "pool" and pools[value] < 68):
-            print("  Invalid choice or insufficient space. Try again.")
+            notice = "Invalid choice or insufficient space. Try again."
+            print(notice)
             continue
         if key == "id":
             try:
                 available(value)
             except RuntimeError:
-                print("  ID unavailable or cluster check failed.")
+                notice = "ID unavailable or cluster check failed."
+                print(notice)
                 continue
         if key == "release" and value != data.get(key):
             data.pop("name", None)
@@ -371,17 +592,32 @@ def metadata(url, work):
     return path.read_bytes()
 
 
+LEGACY_FILES = (
+    "BaseSystem.dmg",
+    "BaseSystem.chunklist",
+    "AppleDiagnostics.dmg",
+    "AppleDiagnostics.chunklist",
+    "InstallInfo.plist",
+)
+ESD = "InstallESDDmg.pkg"
+
+
 def catalogue_package(major, work):
     print("Checking the Apple software update catalogue…", flush=True)
     try:
         products = plistlib.loads(metadata(CATALOG, work))["Products"]
     except (RuntimeError, plistlib.InvalidFileException, KeyError) as error:
         raise RuntimeError(
-            "Apple catalogue unavailable. Retry FULL with a direct Apple URL or use Internet Recovery."
+            "Apple catalogue unavailable. Retry or use DIY Internet Recovery."
         ) from error
     for product in sorted(products.values(), key=lambda p: p["PostDate"], reverse=True):
         items = product.get("Packages", [])
         pkg = next((p for p in items if p.get("URL", "").endswith("/InstallAssistant.pkg")), None)
+        if major.startswith("10."):
+            files = {p["URL"].rsplit("/", 1)[-1]: p for p in items if p.get("URL")}
+            pkg = None
+            if all(name in files for name in (*LEGACY_FILES, ESD)):
+                pkg = dict(files[ESD], support={name: files[name] for name in LEGACY_FILES})
         if not pkg:
             continue
         dist = product.get("Distributions", {})
@@ -395,9 +631,13 @@ def catalogue_package(major, work):
         match = re.search(
             rb"<key>(?:macOSProductVersion|VERSION)</key>\s*<string>([0-9.]+)</string>", xml
         )
-        if match and match[1].decode().split(".")[0] == major:
+        if match and (match[1].decode() + ".").startswith(major + "."):
             print("Selected macOS", match[1].decode())
             return pkg
+    if major.startswith("10."):
+        raise RuntimeError(
+            "No complete Apple product for " + major + ". Try DIY Internet Recovery."
+        )
     raise RuntimeError(
         "No matching full installer. Retry with a direct Apple URL or Internet Recovery."
     )
@@ -405,9 +645,13 @@ def catalogue_package(major, work):
 
 def select_package(data, work):
     name, major, *_ = RELEASES[int(data["release"]) - 1]
-    url = input(
-        f"  Apple InstallAssistant.pkg URL for {name} [Enter for Apple catalogue, q cancels] › "
-    ).strip()
+    url = (
+        ""
+        if major.startswith("10.")
+        else input(
+            f"  Apple InstallAssistant.pkg URL for {name} [Enter for Apple catalogue, q cancels] › "
+        ).strip()
+    )
     if url == "q":
         return None
     if url:
@@ -421,12 +665,19 @@ def select_package(data, work):
         pkg = catalogue_package(major, work)
     pkg["URL"] = apple_url(pkg["URL"])
     size = pkg["Size"]
-    require(GIB < size <= 30 * GIB, "Unexpected installer size.")
+    for name, item in pkg.get("support", {}).items():
+        item["URL"] = apple_url(item["URL"])
+        require(
+            0 < item["Size"] < (3 * GIB if name.endswith(".dmg") else 16 << 20),
+            "Unexpected " + name + " size.",
+        )
+        size += item["Size"]
+    require(GIB < pkg["Size"] <= size <= 30 * GIB, "Unexpected installer size.")
     data["media"] = 5 + (size + GIB - 1) // GIB
     check_storage(data)
-    print(
-        f"  {pkg['URL']}\n  {size/GIB:.2f} GiB package • up to {data['media']} GiB sata2 • target unchanged"
-    )
+    print(colour("1;36", f"\n  ◆  {name}   /   Local installation"))
+    print(f"  {size/GIB:.2f} GiB download   •   up to {data['media']} GiB on sata2")
+    print("  " + pkg["URL"])
     if data.get("mode") in ("FULL", "ASSISTED"):
         print(
             "  Automatic guest disk preparation and installation. Keep the console idle in FULL mode."
@@ -494,14 +745,15 @@ def verify_chunks(stream, manifest, *, sha1=False):
     return full.hexdigest(), (legacy or full).digest()
 
 
-def verify_installer(path, size, manifest, expected):
+def verify_installer(path, size, manifest, expected, asset="InstallAssistant.pkg"):
     require(path.stat().st_size == size, "Incomplete installer.")
     with path.open("rb") as f:
-        if f.read(4) != b"xar!":
+        if asset == "InstallAssistant.pkg" and f.read(4) != b"xar!":
             raise InvalidPackage("Expected an Apple XAR package.")
-        f.seek(-512, 2)
-        if f.read(4) != b"koly":
-            raise InvalidPackage("Missing pkgdmg trailer.")
+        if asset in ("InstallAssistant.pkg", ESD):
+            f.seek(-512, 2)
+            if f.read(4) != b"koly":
+                raise InvalidPackage("Missing pkgdmg trailer.")
         f.seek(0)
         return verify_chunks(f, manifest, sha1=expected is not None and len(expected) == 20)
 
@@ -532,7 +784,7 @@ def package_digest(value):
 class InstallerRecord(NamedTuple):
     release: str
     size: int
-    catalogue: str
+    catalogue: str | None
     file_sha1: str
     manifest_sha1: str | None = None
 
@@ -548,6 +800,30 @@ SEQUOIA_URL = (
     "8j0gj24j4tvu2yj5flu5uw1989rs4i4yjc/InstallAssistant.pkg"
 )
 INSTALLERS = {
+    "https://swcdn.apple.com/content/downloads/62/53/012-90253-A_05NBWHTA4J/wk1on4mznvduz1jbd0javp5p1zid5z5uvn/InstallAssistant.pkg": InstallerRecord(
+        "macOS 11.7.1 (20G918)", 12410109410, None, "a4b29ef08f011951ee88544d1e2f4f2829c74a42"
+    ),
+    "https://swcdn.apple.com/content/downloads/34/21/062-40406-A_GZQ27OUQER/ggclib72ow1omcvfexvp84bc9x5ei5tyqu/InstallAssistant.pkg": InstallerRecord(
+        "macOS 12.7.6 (21H1320)", 12409187001, None, "c6c739887291bb4ac38f62e98a783ea078c7a529"
+    ),
+    "https://swcdn.apple.com/content/downloads/40/12/140-75436-A_GB8UWVHS9N/5xfegq6xrfx5iewmc26aruzvv4ykpubijg/InstallAssistant.pkg": InstallerRecord(
+        "macOS 14.8.8 (23J620)", 13654004934, None, "731d86e52367f2eaa388b4f1535799d28b836cdd"
+    ),
+    "https://swcdn.apple.com/content/downloads/13/30/140-88558-A_TN3FIE7J63/p61cqj3ktmcqilz3q64ls4ekp1os9c8qbp/InstallAssistant.pkg": InstallerRecord(
+        "macOS 14.8.9 (23J631)", 13654790295, None, "a8b796d408b5b3870be14161b43042b8bfca40f9"
+    ),
+    "https://swcdn.apple.com/content/downloads/57/63/142-25748-A_9TJ4EWAV9X/kai6jx18zkb0vhaxe8wss69i17hx7furqv/InstallAssistant.pkg": InstallerRecord(
+        "macOS 14.8.10 (23J643)", 13653261174, None, "dfc9b187532b7943c55137ae56198260f0f40efa"
+    ),
+    "https://swcdn.apple.com/content/downloads/02/21/142-54128-A_OWMUBNYT6S/xlorkwl2msc8dgn34ayr8dk2jm8xka68z3/InstallAssistant.pkg": InstallerRecord(
+        "macOS 26.7.3 (25G342)", 18388869343, None, "549e175e2887896b0ca1a11f42ceb4faca8c1a14"
+    ),
+    "https://swcdn.apple.com/content/downloads/41/14/142-74223-A_H5G5MXYK6W/pda2h5x998ukm40i2pciefgiko6caf3llw/InstallAssistant.pkg": InstallerRecord(
+        "macOS 26.7.4 (25G429)", 18391199226, None, "6d277f463440f8f9ada00c6d5a3959074df686c5"
+    ),
+    "https://swcdn.apple.com/content/downloads/56/25/142-76409-A_12GDBACTIY/h1z8je5npxmtjlll9qr3pnc4gsm5b6dnmf/InstallAssistant.pkg": InstallerRecord(
+        "macOS 26.7.5 (25G450)", 18389700804, None, "3e210b9babcc5d9f35e5726d303749a150862073"
+    ),
     VENTURA_URL: InstallerRecord(
         "Ventura 13.7.8 (22H730)",
         12205110942,
@@ -569,8 +845,10 @@ def verification_plan(pkg, work):
     url = pkg.get("IntegrityDataURL")
     record = INSTALLERS.get(pkg["URL"])
     if record:
+        # A missing catalogue pin means the exact asset uses AppleDB SHA-1
+        # plus all Apple SHA-256 chunks. Never substitute for a SHA-256 digest.
         require(pkg["Size"] == record.size, f"Unexpected {record.release} package size.")
-        if expected is not None:
+        if expected is not None and (record.catalogue or len(expected) != 20):
             require(
                 expected.hex() in (record.catalogue, record.file_sha1),
                 f"{record.release} catalogue changed. Review package metadata before downloading.",
@@ -604,6 +882,7 @@ class InvalidPackage(RuntimeError):
 def installer(pkg, work):
     expected, manifest = verification_plan(pkg, work)
     url, size = pkg["URL"], pkg["Size"]
+    asset = url.rsplit("/", 1)[-1]
     key = hashlib.sha256(url.encode()).hexdigest()
     cached = CACHE / (key + ".pkg")
     stamp = cached.with_suffix(".sha256")
@@ -614,11 +893,11 @@ def installer(pkg, work):
         require(disputed.stat().st_size == size, f"Unexpected size for {disputed}.")
     free = shutil.disk_usage(CACHE).free
     require(free >= size + 10 * GIB, f"Need {size/GIB+10:.1f} GiB free to stage the installer.")
-    print("Checking installer cache…", flush=True)
+    print(f"Checking cache for {asset}…", flush=True)
     if cached.is_file() and cached.stat().st_size == size and stamp.is_file():
-        print("Verifying cached Apple InstallAssistant.pkg…", flush=True)
+        print(f"Verifying cached Apple {asset}…", flush=True)
         try:
-            digest, actual = verify_installer(cached, size, manifest, expected)
+            digest, actual = verify_installer(cached, size, manifest, expected, asset)
         except InvalidPackage:
             # A changed manifest must not trigger another multi-GiB download
             # when the local file is still identical to its verified copy.
@@ -641,7 +920,7 @@ def installer(pkg, work):
         f"Need {needed/GIB:.1f} GiB free for full installer staging.",
     )
     if existing != size:
-        print("Downloading Apple InstallAssistant.pkg…", flush=True)
+        print(f"Downloading Apple {asset}…", flush=True)
         run(
             *CURL,
             "-#",
@@ -661,9 +940,9 @@ def installer(pkg, work):
         )
     if path == disputed:
         print("Rechecking retained installer without downloading the package again.", flush=True)
-    print("Verifying Apple InstallAssistant.pkg…", flush=True)
+    print(f"Verifying Apple {asset}…", flush=True)
     try:
-        digest, actual = verify_installer(path, size, manifest, expected)
+        digest, actual = verify_installer(path, size, manifest, expected, asset)
         if expected is not None and actual != expected:
             if path != disputed:
                 path.replace(disputed)
@@ -679,6 +958,27 @@ def installer(pkg, work):
     path.replace(cached)
     stamp.write_text(digest)
     return cached
+
+
+def legacy_support(pkg, work):
+    """Use one signed BaseSystem for both boot and the installer app."""
+    source = work / "legacy"
+    source.mkdir()
+    for name in LEGACY_FILES:
+        os.link(installer(pkg["support"][name], work), source / name)
+    run(sys.executable, "-I", "-c", HELPER, resource(RECOVERY, work), cwd=source, live=True)
+    info = plistlib.loads((source / "InstallInfo.plist").read_bytes())
+    payload = info.get("Payload Image Info", {})
+    require(
+        payload.get("URL", "").rsplit("/", 1)[-1] in (ESD, "InstallESD.dmg"),
+        "Unexpected InstallInfo payload.",
+    )
+    payload.update(URL="InstallESD.dmg", id="com.apple.dmg.InstallESD")
+    for key in ("chunklistURL", "chunklistid"):
+        payload.pop(key, None)
+    # The input is hard-linked to the cache. Write a separate output.
+    (work / "InstallInfo.plist").write_bytes(plistlib.dumps(info))
+    return source
 
 
 def app_archive(package, output):
@@ -732,7 +1032,20 @@ trap 'echo "Installation stopped at line $LINENO. Check diskutil list." >&2' ERR
 for tool in diskutil plutil dd awk; do
     command -v "$tool" >/dev/null || stop "Missing $tool"
 done
-field() { diskutil info -plist "$1" | plutil -extract "$2" raw -o - -; }
+field() {
+    local info result
+    info=$(diskutil info -plist "$1") || return 1
+    if result=$(plutil -extract "$2" raw -o - - <<<"$info" 2>/dev/null); then
+        echo "$result"
+    else
+        # Before Monterey, plutil only supports the -p representation.
+        plutil -p - <<<"$info" | awk -v key="$2" '
+            $1 == "\"" key "\"" && $2 == "=>" && NF == 3 {
+                value=$3; gsub(/"/,"",value); count++
+            }
+            END { if (count != 1) exit 1; print value }'
+    fi
+}
 claim() {
     [[ $(field "$1" TotalSize) == "@BYTES@" ]] || return 1
     [[ $(dd if="$1" bs=512 count=1 2>/dev/null) == "@CLAIM@" ]]
@@ -790,6 +1103,10 @@ def provision_media(data, work, image):
         disk.truncate(capacity)
     script = PROVISION.replace("@CLAIM@", claim).replace("@BYTES@", str(capacity))
     script = script.replace("@GIB@", data["disk"]).replace("@ID@", data["id"])
+    if int(data.get("release", "8")) <= 3:
+        app = "Install macOS " + RELEASES[int(data["release"]) - 1][0] + ".app"
+        guard = f'[[ -x "/{app}/Contents/Resources/startosinstall" ]] || stop "Wrong BaseSystem installer"'
+        script = script.replace("disks=$(diskutil", guard + "\ndisks=$(diskutil")
     (work / "auto.sh").write_text(script)
     files = [work / "auto.sh"]
     if data["mode"] == "FULL":
@@ -805,7 +1122,7 @@ def provision_media(data, work, image):
     run("mcopy", "-i", image, *files, "::/")
 
 
-RECOVERY_SCRIPT = r"""#!/bin/bash
+STAGE = r"""#!/bin/bash
 set -euo pipefail
 cd /Volumes/RECOVERY
 stage=/Volumes/Stage
@@ -815,6 +1132,26 @@ stage=/Volumes/Stage
 }
 mkdir "$stage/LocalInstaller"
 cd "$stage/LocalInstaller"
+"""
+
+LAUNCH = r"""
+args=(--volume /Volumes/macOS --agreetolicense)
+if [[ "$app" == "Install macOS High Sierra.app" ]]; then
+    args+=(--applicationpath "$PWD/$app" --nointeraction)
+fi
+if [[ ${1:-} == unattended ]]; then
+    echo "Launching macOS installation. The guest will restart."
+    if "$PWD/$app/Contents/Resources/startosinstall" "${args[@]}"; then
+        exit 0
+    fi
+    echo "Automatic installation failed. Opening the local installer instead."
+fi
+echo "Choose the macOS target in the installer. Never select Stage."
+exec "$PWD/$app/Contents/MacOS/InstallAssistant"
+"""
+
+
+RECOVERY_SCRIPT = STAGE + r"""
 echo "Reassembling the Apple package on Stage…"
 cat /Volumes/RECOVERY/IA[0-9][0-9] > InstallAssistant.pkg
 [[ $(stat -f %z InstallAssistant.pkg) == @SIZE@ ]] || { echo "Incomplete package"; exit 1; }
@@ -840,16 +1177,22 @@ fi
 }
 mkdir -p "$app/Contents/SharedSupport"
 mv InstallAssistant.pkg "$app/Contents/SharedSupport/SharedSupport.dmg"
-if [[ ${1:-} == unattended ]]; then
-    echo "Launching macOS installation. The guest will restart."
-    if "$PWD/$app/Contents/Resources/startosinstall" --volume /Volumes/macOS --agreetolicense; then
-        exit 0
-    fi
-    echo "Automatic installation failed. Opening the local installer instead."
+""" + LAUNCH
+
+LEGACY_SCRIPT = STAGE + r"""
+app="Install macOS @NAME@.app"
+echo "Building $app from Apple Recovery…"
+cp -R "/$app" .
+support="$app/Contents/SharedSupport"
+mkdir -p "$support"
+cp /Volumes/RECOVERY/com.apple.recovery.boot/BaseSystem.{dmg,chunklist} "$support/"
+cp /Volumes/RECOVERY/AppleDiagnostics.{dmg,chunklist} /Volumes/RECOVERY/InstallInfo.plist "$support/"
+cat /Volumes/RECOVERY/IA[0-9][0-9] > "$support/InstallESD.dmg"
+[[ $(stat -f %z "$support/InstallESD.dmg") == @SIZE@ ]] || { echo "Incomplete ESD"; exit 1; }
+if command -v shasum >/dev/null; then
+    echo "@SHA@  $support/InstallESD.dmg" | shasum -a 256 -c -
 fi
-echo "Choose the macOS target in the installer. Never select Stage."
-exec "$PWD/$app/Contents/MacOS/InstallAssistant"
-"""
+""" + LAUNCH
 
 
 def add_installer(data, work, image, package, archive):
@@ -857,19 +1200,37 @@ def add_installer(data, work, image, package, archive):
     script = work / "install.sh"
     name = RELEASES[int(data["release"]) - 1][0]
     size = package.stat().st_size
+    if archive:
+        files = [archive]
+        template = RECOVERY_SCRIPT.replace("@APP@", file_hash(archive))
+    else:
+        files = [
+            work / "InstallInfo.plist",
+            work / "legacy/AppleDiagnostics.dmg",
+            work / "legacy/AppleDiagnostics.chunklist",
+        ]
+        template = LEGACY_SCRIPT
     script.write_text(
-        RECOVERY_SCRIPT.replace("@NAME@", name)
+        template.replace("@NAME@", name)
         .replace("@SIZE@", str(size))
-        .replace("@APP@", file_hash(archive))
         .replace("@SHA@", package.with_suffix(".sha256").read_text())
     )
-    run("mcopy", "-i", image, archive, script, "::/", timeout=900)
+    run("mcopy", "-i", image, *files, script, "::/", timeout=900)
     # Stream bounded pieces straight into FAT32. No intermediate segment file.
     parts = (size + PART_SIZE - 1) // PART_SIZE
     with package.open("rb", buffering=0) as src:
         for index in range(parts):
-            print(f"Staging installer • part {index+1} of {parts}", flush=True)
+            if interactive():
+                print(
+                    f"\r\033[K  {colour('36','◆')}  Staging installer   {index+1} / {parts}",
+                    end="",
+                    flush=True,
+                )
+            else:
+                print(f"Staging installer • part {index+1} of {parts}", flush=True)
             stream_part(src, min(PART_SIZE, size - src.tell()), image, index)
+    if interactive():
+        print()
     elapsed("Installer staging", started)
 
 
@@ -934,16 +1295,21 @@ def prepare(data, work, package=None):
     boot = work / "boot.raw"
     shutil.copyfile(resource(EFI, work), boot)
     personalize(boot, work, release, data["mac"])
-    source = recovery(release, work)
+    legacy = package is not None and release <= 3
+    source = work / "legacy" if legacy else recovery(release, work)
     folder = work / "com.apple.recovery.boot"
     folder.mkdir()
     for suffix in ("dmg", "chunklist"):
         file = source / ("BaseSystem." + suffix)
         os.link(file, folder / file.name)
     if package:
-        archive = work / "app.cpio"
-        app_archive(package, archive)
-        payload = sum(p.stat().st_size for p in (package, archive, *folder.iterdir()))
+        archive = None
+        if legacy:
+            payload = package.stat().st_size + sum(p.stat().st_size for p in source.iterdir())
+        else:
+            archive = work / "app.cpio"
+            app_archive(package, archive)
+            payload = sum(p.stat().st_size for p in (package, archive, *folder.iterdir()))
         capacity = media_size(payload)
         require(capacity <= data["media"], "Recovery contents exceed the confirmed capacity.")
         data["media"] = capacity
@@ -1021,6 +1387,10 @@ def frame(data, work):
 
 
 def recovery_menu(screen):
+    return utility_panel(screen, False) or utility_panel(screen, True)
+
+
+def utility_panel(screen, light):
     # Look for the four vertically aligned utility icons with text beside
     # them on the central panel. No OCR, screenshot storage or remote VNC.
     w, h, pixels = screen
@@ -1030,7 +1400,8 @@ def recovery_menu(screen):
 
         def sample(x, y):
             offset = (y * w + w // 2 + x * scale) * 3
-            return pixels[offset : offset + 3]
+            rgb = pixels[offset : offset + 3]
+            return tuple(255 - c for c in rgb) if light else rgb
 
         rows = []
         for y in range(0, h, 4 * scale):
@@ -1043,7 +1414,7 @@ def recovery_menu(screen):
                     any(max(p) > 110 for p in text) and sum(max(p) < 100 for p in text) > 35,
                 )
             )
-        for pitch in range(19, 27):
+        for pitch in range(16 if light else 19, 27):
             for top in range(2, len(rows) - 3 * pitch - 12):
                 if not rows[top][0]:
                     continue
@@ -1051,7 +1422,7 @@ def recovery_menu(screen):
                 if (
                     all(sum(r[0] for r in b) >= 7 and sum(r[2] for r in b) >= 2 for b in blocks)
                     and sum(any(r[1] for r in b) for b in blocks) >= 2
-                    and all(not rows[top + i * pitch + 16][0] for i in range(3))
+                    and all(not rows[top + i * pitch + (14 if light else 16)][0] for i in range(3))
                 ):
                     return True
     return False
@@ -1336,6 +1707,8 @@ def main():
                     print("Cancelled.")
                     return
                 started = time.monotonic()
+                if "support" in pkg:
+                    legacy_support(pkg, work)
                 package = installer(pkg, work)
                 elapsed("Installer retrieval and verification", started)
             prepare(data, work, package)
