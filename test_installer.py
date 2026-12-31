@@ -161,3 +161,51 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(data["media"], 18)
             self.assertEqual(curl.call_count, 2)
             self.assertIn("-sSI", curl.call_args.args)
+
+    def test_catalogue_digest_encodings(self):
+        body = fixture(b"ventura")
+        pkg = {"URL": "https://swcdn.apple.com/InstallAssistant.pkg", "Size": len(body)}
+
+        def fetch(*cmd, **kw):
+            Path(cmd[-2]).write_bytes(body)
+
+        with patch.object(g, "run", side_effect=fetch) as curl, patch.object(
+            g.shutil, "disk_usage"
+        ) as usage:
+            usage.return_value.free = 100 * g.GIB
+            for algorithm in (hashlib.sha1, hashlib.sha256):
+                h = algorithm(body)
+                for value in (h.hexdigest(), h.hexdigest().upper().encode(), h.digest()):
+                    pkg["Digest"] = plistlib.loads(plistlib.dumps(value))
+                    self.assertEqual(g.installer(pkg, self.work).read_bytes(), body)
+            self.assertEqual(curl.call_count, 1)
+            pkg["Digest"] = "0" * 40
+            with self.assertRaisesRegex(g.InvalidPackage, "digest mismatch"):
+                g.installer(pkg, self.work)
+
+    def test_invalid_digest_before_download(self):
+        with patch.object(g, "run") as curl:
+            for invalid in ("x" * 40, "abc", bytes(45), 40):
+                with self.assertRaisesRegex(RuntimeError, "digest"):
+                    g.installer({"Digest": invalid}, self.work)
+            curl.assert_not_called()
+
+    def test_verification_error_preserves_download_for_retry(self):
+        body = fixture(b"ventura")
+        pkg = {
+            "URL": "https://swcdn.apple.com/InstallAssistant.pkg",
+            "Size": len(body),
+            "Digest": hashlib.sha1(body).hexdigest(),
+        }
+
+        def fetch(*cmd, **kw):
+            Path(cmd[-2]).write_bytes(body)
+
+        with patch.object(g, "run", side_effect=fetch) as curl, patch.object(
+            g.shutil, "disk_usage"
+        ) as usage:
+            usage.return_value.free = 100 * g.GIB
+            with patch.object(g, "file_hash", side_effect=OSError), self.assertRaises(OSError):
+                g.installer(pkg, self.work)
+            self.assertEqual(g.installer(pkg, self.work).read_bytes(), body)
+            self.assertEqual(curl.call_count, 1)

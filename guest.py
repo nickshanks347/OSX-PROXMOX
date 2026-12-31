@@ -437,9 +437,8 @@ def verify_chunks(stream, manifest):
         length, digest = record.unpack_from(manifest, pos)
         require(0 < length <= 64 << 20, "Unexpected Apple chunk size.")
         part = stream.read(length)
-        require(
-            len(part) == length and hashlib.sha256(part).digest() == digest, "Apple chunk mismatch."
-        )
+        if len(part) != length or hashlib.sha256(part).digest() != digest:
+            raise InvalidPackage("Apple chunk mismatch.")
     require(not stream.read(1), "Extra data after final Apple chunk.")
 
 
@@ -448,7 +447,30 @@ def file_hash(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def package_digest(value):
+    """Apple catalogues can encode the package hash as plist data or hex."""
+    if value is None:
+        return None
+    if isinstance(value, bytes) and len(value) in (20, 32):
+        return value
+    if isinstance(value, bytes):
+        try:
+            value = value.decode("ascii")
+        except UnicodeDecodeError:
+            raise RuntimeError("Unsupported binary Apple package digest.") from None
+    if isinstance(value, str) and re.fullmatch(
+        r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", value.strip()
+    ):
+        return bytes.fromhex(value.strip())
+    raise RuntimeError("Invalid Apple package digest. Expected SHA-1 or SHA-256 in binary or hex.")
+
+
+class InvalidPackage(RuntimeError):
+    """Only discard downloaded bytes when verification proves them invalid."""
+
+
 def installer(pkg, work):
+    expected = package_digest(pkg.get("Digest"))
     url, size = pkg["URL"], pkg["Size"]
     key = hashlib.sha256(url.encode()).hexdigest()
     cached = CACHE / (key + ".pkg")
@@ -461,18 +483,16 @@ def installer(pkg, work):
         and stamp.is_file()
         and matches(cached, stamp.read_text())
     )
-    needed = size + 12 * GIB + (0 if ready else size)
+    existing = partial.stat().st_size if partial.is_file() else 0
+    needed = size + 12 * GIB + (0 if ready else max(0, size - existing))
     require(
         shutil.disk_usage(CACHE).free >= needed,
         f"Need {needed/GIB:.1f} GiB free for full installer staging.",
     )
     manifest = metadata(pkg["IntegrityDataURL"], work) if pkg.get("IntegrityDataURL") else None
     path = cached if ready else partial
-    print(
-        "Verifying cached package…" if ready else "Downloading Apple InstallAssistant.pkg…",
-        flush=True,
-    )
-    if not ready and (not partial.exists() or partial.stat().st_size != size):
+    if not ready and existing != size:
+        print("Downloading Apple InstallAssistant.pkg…", flush=True)
         run(
             *CURL,
             "-#",
@@ -490,22 +510,27 @@ def installer(pkg, work):
             live=True,
             timeout=None,
         )
+    print("Verifying Apple InstallAssistant.pkg…", flush=True)
     try:
         require(path.stat().st_size == size, "Incomplete installer.")
         with path.open("rb") as f:
-            require(f.read(4) == b"xar!", "Expected an Apple XAR package.")
+            if f.read(4) != b"xar!":
+                raise InvalidPackage("Expected an Apple XAR package.")
             f.seek(-512, 2)
-            require(f.read(4) == b"koly", "Missing pkgdmg trailer.")
+            if f.read(4) != b"koly":
+                raise InvalidPackage("Missing pkgdmg trailer.")
             if manifest is not None:
                 f.seek(0)
                 verify_chunks(f, manifest)
         digest = stamp.read_text() if ready else file_hash(path)
-        if pkg.get("Digest"):
-            expected = pkg["Digest"]
-            with path.open("rb") as f:
-                actual = hashlib.file_digest(f, {20: "sha1", 32: "sha256"}[len(expected)]).digest()
-            require(actual == expected, "Apple package digest mismatch.")
-    except Exception:
+        if expected is not None:
+            actual = bytes.fromhex(digest)
+            if len(expected) == 20:
+                with path.open("rb") as f:
+                    actual = hashlib.file_digest(f, "sha1").digest()
+            if actual != expected:
+                raise InvalidPackage("Apple package digest mismatch.")
+    except InvalidPackage:
         if not ready:
             partial.unlink(missing_ok=True)
         raise
