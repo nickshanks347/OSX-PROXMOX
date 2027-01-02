@@ -18,7 +18,7 @@ class AutomationTests(unittest.TestCase):
         self.media = self.work / "RECOVERY"
         self.media.mkdir()
         with patch.object(g, "run"):
-            g.provision_media(self.data, self.work, self.work / "recovery.raw")
+            g.provision_media(self.data, self.work, self.work / "recovery.raw", 8)
         with (self.work / "target.raw").open("rb") as disk:
             self.claim = disk.read(512).decode()
         self.assertEqual(len(self.claim), 512)
@@ -169,18 +169,104 @@ dd() {
                 ["qmp_capabilities", "query-uuid"],
             )
 
-    def test_gate_refuses_bad_answer(self):
-        script = (
-            (self.work / "go")
-            .read_text()
-            .replace("/Volumes/RECOVERY/auto.sh", str(self.work / "fake"))
+    def launch(self, listing="", mounted=False, answer=None, missing=None, fail=False):
+        root = self.work / "Volumes"
+        root.mkdir(exist_ok=True)
+        gate = g.gate_name(self.data)
+        (self.media / gate).write_text(
+            (self.work / gate).read_text().replace("/Volumes/", str(root) + "/")
         )
-        (self.work / "fake").write_text("echo launched")
-        for answer in ("wrong", self.data["answer"]):
-            result = subprocess.run(
-                ["bash", "-c", script], input=answer + "\n", capture_output=True, text=True
-            )
-            self.assertEqual("launched" in result.stdout, answer == self.data["answer"])
+        for name in ["install.sh", "app.cpio", *(f"IA{i:02}" for i in range(8))]:
+            (self.media / name).write_text("fixture")
+        (self.media / "auto.sh").write_text("echo launched")
+        if missing:
+            (self.media / missing).unlink()
+        if mounted:
+            (root / "RECOVERY").mkdir()
+            for file in self.media.iterdir():
+                (root / "RECOVERY" / file.name).write_bytes(file.read_bytes())
+        mocks = """
+diskutil() {
+    echo "$*" >> inventory
+    printf '%s\\n' "$listing"
+}
+mount_msdos() {
+    echo "$*" >> mounts
+    [[ $fail == False ]] || return 1
+    cp RECOVERY/* "$4/"
+}
+"""
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                mocks + g.launch_command(self.data).replace("/Volumes/", str(root) + "/"),
+            ],
+            cwd=self.work,
+            env=dict(os.environ, listing=listing, fail=str(fail)),
+            input=(self.data["answer"] if answer is None else answer) + "\n",
+            capture_output=True,
+            text=True,
+        )
+
+    def test_gate_refuses_bad_answer(self):
+        result = self.launch(mounted=True, answer="wrong")
+        self.assertNotIn("launched", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.work / "inventory").exists())
+
+    def test_existing_mount(self):
+        result = self.launch(mounted=True)
+        self.assertIn("launched", result.stdout)
+        self.assertFalse((self.work / "mounts").exists())
+
+    def test_sequoia_mount(self):
+        result = self.launch("""/dev/disk0 (internal, physical):
+   0:                      *85.9 GB disk0
+/dev/disk1 (internal, physical):
+   0:             RECOVERY *17.2 GB disk1
+/dev/disk2 (internal, physical):
+   0: FDisk_partition_scheme *100.7 MB disk2
+   1: DOS_FAT_32 EFI-PX-HACK 100.7 MB disk2s1""")
+        self.assertIn("launched", result.stdout, result.stderr)
+        self.assertEqual(
+            (self.work / "mounts").read_text().strip(),
+            f"-o rdonly /dev/disk1 {self.work}/Volumes/RECOVERY",
+        )
+
+    def test_ambiguous_or_missing_recovery(self):
+        for listing in (
+            "",
+            "0: RECOVERY 1 GB disk0s1",
+            "0: RECOVERY 1 GB disk0\n0: RECOVERY 2 GB disk2",
+        ):
+            result = self.launch(listing)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((self.work / "mounts").exists())
+
+    def test_mount_failure(self):
+        result = self.launch("0: RECOVERY 17 GB disk12", fail=True)
+        self.assertIn("/dev/disk12 ", (self.work / "mounts").read_text())
+        self.assertNotIn("Waiting for", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_missing_segment(self):
+        result = self.launch(mounted=True, missing="IA07")
+        self.assertIn("IA07", result.stdout)
+        self.assertNotIn("Waiting for", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_wrong_media(self):
+        result = self.launch(mounted=True, missing=g.gate_name(self.data))
+        self.assertNotIn("Waiting for", result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_mount_command_keymap(self):
+        with patch.object(g, "send_keys") as send:
+            g.type_line(self.data, g.launch_command(self.data))
+        for group in send.call_args.args[1]:
+            for key in group:
+                self.assertRegex(key, r"^[a-z0-9][a-z0-9_]*$")
 
     def test_barcode(self):
         widths = [2, 5] * 6
@@ -200,7 +286,7 @@ dd() {
         ) as entered:
             with self.assertRaisesRegex(RuntimeError, "No authorization"):
                 g.automate(self.data, self.work)
-            entered.assert_called_once_with(self.data, "bash /Volumes/RECOVERY/go")
+            entered.assert_called_once_with(self.data, g.launch_command(self.data))
 
     def test_qm_import(self):
         config = "sata0: tank:boot,size=96M\nsata1: tank:target,size=64G\nsata2: tank:rec,size=17G"
@@ -231,7 +317,7 @@ dd() {
             g.automate(self.data, self.work)
             self.assertEqual(
                 [item.args[1] for item in entered.call_args_list],
-                ["bash /Volumes/RECOVERY/go", self.data["answer"]],
+                [g.launch_command(self.data), self.data["answer"]],
             )
 
     def test_screen_detection(self):

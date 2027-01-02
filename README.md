@@ -58,6 +58,10 @@ bash /Volumes/RECOVERY/auto.sh
 
 The wizard imports a fresh sparse target with a random first-sector marker. The guest requires three physical disks, exactly one marker match at the requested byte capacity, a writable whole disk and no detected partitions or existing macOS or Stage mounts. It checks the marker again before creating a GUID partition table and APFS macOS volume. Formatting consumes the marker. It checks the APFS physical store, adds Stage in that container, reassembles the package and runs Apple's `startosinstall --volume /Volumes/macOS --agreetolicense`. Only the guest restarts. If the command fails, the helper tries the graphical installer. Select **macOS**, never Stage.
 
+**Sequoia and unmounted Recovery media.** FULL checks /Volumes/RECOVERY before starting its launcher. If the directory is absent, it looks for exactly one whole physical disk labelled RECOVERY, creates the mount point inside the guest and uses mount_msdos in read-only mode. Disk numbering can change between boots. The launcher name is specific to the new VM. It checks for both scripts, every expected installer segment and the release-specific support files before requesting authorization. Allow about 35 seconds for Terminal to receive the command. Leave the keyboard idle during this step.
+
+If the volume is ambiguous, the mount fails or files are missing, stop and inspect the guest console. Do not run auto.sh with incomplete media. The manual read-only mount was confirmed on Sequoia. The automated fallback still needs a live test on newly created FULL media. Existing guests retain their original scripts.
+
 A language picker, unexpected layout, non-US keyboard, unavailable monitor or unsupported shortcut may require ASSISTED. If disk preparation stops, inspect `diskutil list` before doing anything else. Do not rerun formatting after the disk is prepared. If both volumes are ready and Stage is empty, use the MANUAL helper below. If Stage already contains the reconstructed app, launch its InstallAssistant executable instead of staging again. Do not attach extra disks or clone an unconsumed target and its paired Recovery media.
 
 ### DIY and MANUAL
@@ -145,6 +149,7 @@ python3 -B -c 'import guest; print(guest.RECOVERY_SCRIPT)' | shellcheck -
 python3 -B -c 'import guest; print(guest.LEGACY_SCRIPT)' | shellcheck -
 python3 -B -c 'import guest; print(guest.PROVISION)' | shellcheck -
 python3 -B -c 'import guest; print(guest.GATE)' | shellcheck -
+python3 -B -c 'import guest; print(guest.MOUNT_RECOVERY)' | shellcheck -s bash -
 python3 -B -m unittest -v
 ```
 

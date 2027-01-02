@@ -1335,6 +1335,10 @@ exec bash /Volumes/RECOVERY/install.sh unattended
 
 GATE = r"""#!/bin/bash
 set -eu
+cd /Volumes/RECOVERY
+for file in auto.sh install.sh @FILES@; do
+    [[ -f "$file" && -s "$file" ]] || { echo "Missing or empty installer file: $file"; exit 1; }
+done
 echo "Waiting for OSX-PROXMOX…"
 printf '@BANDS@\033[0m\n'
 read -r -t 35 answer || exit 1
@@ -1343,7 +1347,7 @@ exec bash /Volumes/RECOVERY/auto.sh
 """
 
 
-def provision_media(data, work, image):
+def provision_media(data, work, image, parts):
     claim = secrets.token_hex(256)
     capacity = int(data["disk"]) * GIB
     # Sparse, never mounted. Only qm create imports this fresh file.
@@ -1366,8 +1370,22 @@ def provision_media(data, work, image):
         bands = "".join(
             r"\033[4" + str(1 + i % 2) + "m" + " " * n for i, n in enumerate(data["widths"])
         )
-        (work / "go").write_text(GATE.replace("@BANDS@", bands).replace("@ANSWER@", data["answer"]))
-        files.append(work / "go")
+        required = [f"IA{i:02}" for i in range(parts)]
+        if int(data["release"]) <= 3:
+            required.extend(
+                "com.apple.recovery.boot/" + f if f.startswith("BaseSystem.") else f
+                for f in LEGACY_FILES
+            )
+        else:
+            required.append("app.cpio")
+        # Bind the launch path to this VM before executing anything on the volume.
+        gate = work / gate_name(data)
+        gate.write_text(
+            GATE.replace("@FILES@", " ".join(required))
+            .replace("@BANDS@", bands)
+            .replace("@ANSWER@", data["answer"])
+        )
+        files.append(gate)
     run("mcopy", "-i", image, *files, "::/")
 
 
@@ -1479,6 +1497,7 @@ def add_installer(data, work, image, package, archive):
     finally:
         progress.finish(success)
     elapsed("Installer staging", started)
+    return parts
 
 
 def stream_part(src, length, image, index, progress=None):
@@ -1571,9 +1590,9 @@ def prepare(data, work, package=None):
     run("mcopy", "-i", image, "-s", folder, "::/", timeout=900)
 
     if package:
-        add_installer(data, work, image, package, archive)
+        parts = add_installer(data, work, image, package, archive)
         if data.get("mode") in ("FULL", "ASSISTED"):
-            provision_media(data, work, image)
+            provision_media(data, work, image, parts)
 
 
 def hardware(vendor, release):
@@ -1721,9 +1740,14 @@ def type_line(data, line):
         "'": "apostrophe",
         ";": "semicolon",
         "\\": "backslash",
+        "[": "bracket_left",
+        "]": "bracket_right",
     }
     shifted = {
         "$": "4",
+        "_": "minus",
+        "&": "7",
+        "+": "equal",
         '"': "apostrophe",
         "~": "grave_accent",
         "(": "9",
@@ -1782,6 +1806,25 @@ def check_recovery(vmid, resume=False):
         print("Read the disk flags in the guest console.")
 
 
+def gate_name(data):
+    return "go" + uuid.UUID(data["uuid"]).hex[:16]
+
+
+# Typed into Recovery's Bash 3.2, before the media scripts are accessible.
+# Whole FAT volumes appear as "0: RECOVERY *17.2 GB disk1". Never guess a disk.
+MOUNT_RECOVERY = (
+    'r=/Volumes/RECOVERY; (test -d "$r" || (set -o pipefail; '
+    "d=$(diskutil list physical | awk '"
+    '$2=="RECOVERY" && $NF~/^disk[0-9]+$/{n++;d=$NF}END{if(n==1)print d}'
+    "'"
+    ') && test -n "$d" && mkdir "$r" && mount_msdos -o rdonly "/dev/$d" "$r"))'
+)
+
+
+def launch_command(data):
+    return MOUNT_RECOVERY + ' && bash "$r"/' + gate_name(data)
+
+
 def automate(data, work):
     print("Waiting up to 12 minutes for Recovery. Leave the guest keyboard idle.", flush=True)
     deadline = time.monotonic() + 720
@@ -1797,8 +1840,9 @@ def automate(data, work):
     send_keys(data, [["shift", "meta_l", "t"]])
     time.sleep(7)
     require(not recovery_menu(frame(data, work)), "Terminal did not open.")
-    type_line(data, "bash /Volumes/RECOVERY/go")
-    for _ in range(10):
+    print("Checking Recovery media and mounting read-only if needed…", flush=True)
+    type_line(data, launch_command(data))
+    for _ in range(20):
         time.sleep(1)
         if bands_visible(frame(data, work), data["widths"]):
             type_line(data, data["answer"])
@@ -1903,7 +1947,8 @@ def create(data, vendor, work):
                     f"Automatic input stopped: {error} Check the console. If installation has begun, leave it running."
                 )
         print(
-            "In Recovery → Utilities → Terminal, only if setup has not started, run:\n"
+            "Only if setup has not started and RECOVERY is mounted with all files intact,\n"
+            "run in Recovery → Utilities → Terminal:\n"
             "  bash /Volumes/RECOVERY/auto.sh"
         )
         return
